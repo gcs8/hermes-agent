@@ -1036,15 +1036,18 @@ class PromptCacheWarmer:
 
     def _price_route(self) -> tuple[str, dict[str, str]]:
         """``(model, provider/base_url/api_key)`` whose rates decide a keep-alive: the agent's own route, or
-        Anthropic's list price when the route's runtime places Anthropic's cache markers itself
-        (``prompt_cache_spec``). Such a subscription route has no price entry and only reports what a
+        Anthropic's list price for a local runtime (``process://``) that places Anthropic's cache markers
+        itself (``prompt_cache_spec``). Such a subscription route has no price entry and only reports what a
         finished reply cost, so it can never price a refresh in advance; the read-to-write ratio is the same."""
         from providers import get_provider_profile
 
         agent = self.agent
-        profile = get_provider_profile(agent.provider or "")
-        if getattr(profile, "prompt_cache_spec", None) == "anthropic_spec":
-            return agent.model.removesuffix("[1m]"), {"provider": "anthropic", "base_url": "", "api_key": ""}
+        base_url = str(agent.base_url or "")
+        if base_url.startswith("process://"):
+            profile = get_provider_profile(agent.provider or "")
+            if getattr(profile, "prompt_cache_spec", None) == "anthropic_spec":
+                return str(agent.model or "").removesuffix("[1m]"), {
+                    "provider": "anthropic", "base_url": "", "api_key": ""}
         return agent.model, {"provider": agent.provider, "base_url": agent.base_url,
                              "api_key": getattr(agent, "api_key", "")}
 

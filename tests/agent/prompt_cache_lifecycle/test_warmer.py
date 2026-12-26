@@ -429,10 +429,12 @@ def test_a_refresh_moves_the_clock_and_the_next_one_is_due_from_its_new_deadline
     assert row["task"] == "cache_warm" and json.loads(row["prompt_cache_clock"])["read_tokens"] == 119_997
 
 
-@pytest.mark.parametrize("spec, action", [("anthropic_spec", "warm"), (None, "stop")])
-def test_a_subscription_route_that_caches_on_anthropics_spec_is_priced_at_its_list_rates(monkeypatch, spec, action):
+@pytest.mark.parametrize("base_url, spec, action", [
+    ("process://process-claude", "anthropic_spec", "warm"), ("process://process-claude", None, "stop"),
+    ("https://gateway.invalid/v1", "anthropic_spec", "stop")])
+def test_a_local_runtime_that_caches_on_anthropics_spec_is_priced_at_its_list_rates(monkeypatch, base_url, spec, action):
     """Claude Code behind ``process://`` has no price entry, and its profile only prices finished replies, so
-    keep-alives never ran and the cache-edge compaction that follows them never came due."""
+    keep-alives never ran. A gateway on the same spec sets its own prices, so an unpriced one still refuses."""
     import providers
     from agent.usage_pricing import CostResult
 
@@ -441,8 +443,9 @@ def test_a_subscription_route_that_caches_on_anthropics_spec_is_priced_at_its_li
     real = providers.get_provider_profile
     monkeypatch.setattr(providers, "get_provider_profile", lambda name: profile if name == "process-claude" else real(name))
     warmer = pcw.PromptCacheWarmer(_agent(
-        provider="process-claude", base_url="process://process-claude", model="claude-opus-5-6[1m]",
-        api_mode="chat_completions"))
+        provider="process-claude", base_url=base_url, model="claude-opus-5-6[1m]", api_mode="chat_completions"))
+    warmer._marked = False  # the runtime places the markers, so the payload carries none
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *a, **k: {})
     decision = warmer._decide(400_000, 100)
     assert decision.action == action, decision.stop_reason
 
