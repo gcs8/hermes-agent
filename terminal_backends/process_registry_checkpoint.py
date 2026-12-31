@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 from agent.redact import redact_sensitive_text
 from gateway.systemd_scope import _stop_systemd_unit
 from hermes_constants import hermes_home_key
-from terminal_backends.process_registry_output_log import recorded_exit_code
+from terminal_backends.process_registry_output_log import _exit_path, adoptable_log, recorded_exit_code
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
@@ -33,13 +33,17 @@ def _gap(entry: dict[str, Any], reason: str) -> dict[str, Any]:
             **{key: str(entry.get(key) or "") for key in ("origin_session_id", "owner_session_id")}}
 
 
+def _unprovable(entry: dict[str, Any]) -> bool:
+    """No PID check can prove this job ended: in-sandbox PIDs mean nothing here, malformed ones nowhere."""
+    pid = entry.get("pid")
+    return (entry.get("pid_scope", "host") != "host" or type(pid) is not int or pid <= 0
+            or not isinstance(entry.get("host_start_time"), (int, float, type(None))))
+
+
 class ProcessCheckpointMixin:
     # Homes whose checkpoint this process has read, and the jobs lost by recovery or since (``_gap``), by id.
     recovered_homes: set[str]
     recovery_gaps: dict[str, dict[str, Any]]
-
-    def _init_recovery_evidence(self) -> None:
-        self.recovered_homes, self.recovery_gaps = set(), {}
 
     def _finish_recovery(self, checkpoint_path, gaps: list[dict[str, Any]]) -> None:
         """Remember what recovery lost: the next checkpoint write drops those entries, and with them the only
@@ -105,8 +109,8 @@ class ProcessCheckpointMixin:
             from utils import atomic_json_write  # health: allow PLC0415 -- lazy as before
             path = _checkpoint_path()
             # Every interpreter of the profile (owner, each managed worker) rewrites this file from
-            # its own table; a worker's output-log handoff is its only path to the next one, so a
-            # writer keeps the handoffs it does not track (read-merge-write under one file lock).
+            # its own table; the row is a job's only path to the next one, so a writer keeps the
+            # unresolved ones it does not track (read-merge-write under one file lock).
             # The snapshot is taken under it too: an older one written last would undo a handoff.
             with _FileLock(path.with_name(path.name + ".lock")):
                 with self._lock:
@@ -132,31 +136,29 @@ class ProcessCheckpointMixin:
                     if extra_entries:
                         tracked_ids = {item.get("session_id") for item in entries}
                         entries.extend(item for item in extra_entries if item.get("session_id") not in tracked_ids)
-                    known = {*self._running, *self._finished}
-                entries.extend(self._foreign_handoffs(path, known))
+                entries.extend(self._foreign_jobs(path)[0])
                 atomic_json_write(path, entries)
         except Exception as e:
             logger.debug("Failed to write checkpoint file: %s", e, exc_info=True)
 
-    def _foreign_handoffs(self, path, known) -> list[dict[str, Any]]:
-        """On-disk worker handoffs this registry never tracked whose log still decides an outcome:
-        the process is alive (same start time) or its recorded exit is waiting to be read."""
-        from pathlib import Path
-        from terminal_backends.process_registry_output_log import _exit_path, adoptable_log
-        return [entry for entry in _read_entries(path)[0] if entry["session_id"] not in known
-                and (log := adoptable_log(entry.get("output_log"))) and Path(log).exists()
-                and (_exit_path(log).exists() or self._detached_host_fate(
-                    entry.get("pid"), entry.get("host_start_time")) == "running")]
+    def _foreign_jobs(self, path) -> tuple[list[dict[str, Any]], bool]:
+        """``(rows, whole)``: other interpreters' checkpoint rows that this registry neither tracks nor recorded as lost,
+        less those whose process is gone with no recorded exit to read, and whether the file could be read."""
+        registry: Any = self
+        entries, whole = _read_entries(path)
+        known = {*registry._running, *registry._finished, *self.recovery_gaps}
+        return [entry for entry in entries if entry["session_id"] not in known and (
+            _unprovable(entry)
+            or ((log := adoptable_log(entry.get("output_log"))) and os.path.exists(log) and _exit_path(log).exists())
+            or self._detached_host_fate(entry["pid"], entry.get("host_start_time")) == "running")], whole
 
     def untracked_jobs(self, home) -> tuple[list[dict[str, Any]], bool]:
-        """``(jobs, whole)``: what other interpreters on ``home`` (its managed workers) left in its checkpoint and this
-        registry has not adopted, less those that ended with no notice due, and whether the file could be read. Does I/O."""
-        registry: Any = self
-        entries, whole = _read_entries(home / "processes.json")
-        return [entry for entry in entries if entry["session_id"] not in {*registry._running, *registry._finished} and (
-            entry.get("notify_on_complete") if entry.get("output_log") and recorded_exit_code(entry["output_log"]) is not None
-            else entry.get("pid_scope") != "host" or self._detached_host_fate(
-                entry.get("pid"), entry.get("host_start_time")) == "running")], whole
+        """``_foreign_jobs`` of ``home`` that may still run or owe a notice, and the losses others recorded there (``_gap``),
+        read second: a job is recorded lost before its row goes. Does I/O."""
+        jobs, whole = self._foreign_jobs(home / "processes.json")
+        lost = [gap for gap in self._known_gaps(home / "processes.json") if gap["session_id"] not in self.recovery_gaps]
+        return [job for job in jobs if job.get("notify_on_complete")
+                or recorded_exit_code(str(job.get("output_log") or "")) is None] + lost, whole
 
     def recover_from_checkpoint(self) -> int:
         """On gateway startup, probe PIDs from the checkpoint file; returns how many
@@ -165,7 +167,6 @@ class ProcessCheckpointMixin:
             ProcessSession, _CHECKPOINT_FIELDS, _checkpoint_path,
             _CHECKPOINT_DEFAULTS, _WATCHER_ROUTE_KEYS,
         )
-        from terminal_backends.process_registry_output_log import adoptable_log
 
         # This host adopts what a crashed predecessor left running, so the jobs it starts must
         # survive its own crash for the next one: they stay out of the owner-death supervisor.
@@ -180,20 +181,17 @@ class ProcessCheckpointMixin:
         unresolved_scope_entries: list[dict[str, Any]] = []
         for entry in entries:
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
-            if type(pid) is not int or pid <= 0 or not isinstance(entry.get("host_start_time"), (int, float, type(None))):
-                gaps.append(_gap(entry, "no pid"))  # nothing here can prove which process it was
-                continue
             # The registry is process-global, so every profile's checkpoint carries every live
             # process; a multiplexer recovering several homes must adopt each session once.
             with self._lock:
                 already_tracked = entry.get("session_id") in self._running
             if already_tracked:
                 continue
-            if pid_scope != "host":  # in-sandbox PIDs mean nothing once the env handle is gone
+            if _unprovable(entry):
                 logger.info(
-                    "Skipping recovery for non-host process: %s (pid=%s, scope=%s)",
+                    "Skipping recovery for a process without a usable host PID: %s (pid=%s, scope=%s)",
                     entry.get("command", "unknown")[:60], pid, pid_scope)
-                gaps.append(_gap(entry, "sandbox"))
+                gaps.append(_gap(entry, "no host pid"))
                 continue
             # Alive and still ours: re-attach. A start-time probe that cannot
             # be read is not proof the PID was reused — dropping it would leave

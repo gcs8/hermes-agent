@@ -208,7 +208,8 @@ def _prove(authority, ref, unsupported):
     ended = store.admissions.idle_state(session_id=ref.session_id, evidence=IdleEvidence()).ended_workers
     found, whole = process_registry.untracked_jobs(store.scope.profile_dir)
     read = partial(read, torn=not whole, ended=ended, untracked=[
-        LiveWork(job['session_id'], 'process', 'running', str(job.get('owner_session_id') or ''),
+        LiveWork(job['session_id'], *(('lost_process', 'unknown') if 'reason' in job else ('process', 'running')),
+                 str(job.get('owner_session_id') or ''),
                  str(job.get('origin_session_id') or ''), tuple(job.get('handoffs') or ())) for job in found])
     state = store.admissions.idle_state(session_id=ref.session_id, evidence=read())
     unknown = {view.work.owner_session_id for view in state.work if view.relation == 'unknown'} - {''}

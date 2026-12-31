@@ -312,7 +312,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self.on_output = None
         self.on_close = None
         self._heartbeat_thread: Optional[threading.Thread] = None
-        self._init_recovery_evidence()
+        self.recovered_homes, self.recovery_gaps = set(), {}  # ProcessCheckpointMixin
 
     # ── heartbeat ───────────────────────────────────────────────────────────
     def arm_heartbeat(self, session: ProcessSession, seconds: int) -> int:

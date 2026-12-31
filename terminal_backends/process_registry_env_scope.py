@@ -8,6 +8,8 @@ Only processes without an ``env_ref`` (local and host-recovered ones) fall back 
 
 from typing import Any
 
+from tools.user_device.routes import UNANSWERED_PREFIX
+
 _STOPPED = "__hermes_stopped__"  # a sandbox kill prints it once neither the process nor its group is left
 
 
@@ -28,18 +30,18 @@ class ProcessEnvScopeMixin:
 
     def _kill_in_env(self, session: Any) -> Any:
         """Signal a sandbox process; an error result when the backend never delivered it, so its poller keeps watching.
-        A stop the sandbox does not confirm for the whole group is recorded: the poller sees only the leader."""
+        Unresolved from before the signal until the sandbox finds its whole group gone or the backend says it sent nothing."""
         registry: Any = self
-        pid, not_run = session.pid, getattr(session.env_ref, "not_run", None)
-        reply = session.env_ref.execute(
-            f"kill -- -{pid} 2>/dev/null || kill {pid} 2>/dev/null; for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- -{pid} "
+        pid, earlier = session.pid, session.id in registry.recovery_gaps
+        registry._note_unresolved(session, "stop")
+        reply = session.env_ref.execute(  # a group is "-pid" with no "--" before it: dash and busybox refuse that
+            f"kill -TERM -{pid} 2>/dev/null || kill {pid} 2>/dev/null; for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 -{pid} "
             f"2>/dev/null || kill -0 {pid} 2>/dev/null || {{ echo {_STOPPED}; break; }}; sleep 0.2; done", cwd="/", timeout=5)
-        if not_run is not None and not_run(reply):
-            return {"status": "error", "error": "Kill did not reach the process; session running",
-                    "session_id": session.id, "process_running": True}
-        if _STOPPED not in str(reply.get("output") or "").split():
-            registry._note_unresolved(session, "stop")
-        return None
+        output, refused = str(reply.get("output") or ""), getattr(session.env_ref, "not_run", lambda _reply: False)(reply)
+        if _STOPPED in output.split() or (refused and not earlier and UNANSWERED_PREFIX not in output):
+            registry._note_unresolved(session, "stop", ended=True)
+        return {"status": "error", "error": "Kill did not reach the process; session running",
+                "session_id": session.id, "process_running": True} if refused else None
 
     def settle_env_closed(self, env: Any) -> int:
         """Settle every running process polled through ``env`` as lost, once ``env`` is closed.

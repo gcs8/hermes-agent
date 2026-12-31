@@ -184,18 +184,22 @@ async def probe():
                 registry._running[key] = ProcessSession(id=key, command=SECRET, owner_session_id=sibling, origin_session_id=sibling, **fields)
                 return registry._running[key]
 
+            def reconcile():  # the operator's statement that none of it runs: the file goes, then the memory
+                (home / 'processes.unrecovered.json').unlink()
+                process_registry.recovery_gaps.clear()
+
             lost = tracked('proc_lost')
             process_registry._finish_exited(lost, -1, reason='lost', source='backend_lost')
             out['lost'] = await send('s15')
             process_registry._finished.pop(lost.id)
             out['lost_record_expired'] = await send('s15')
-            process_registry.recovery_gaps.clear()
+            reconcile()
             # A closed environment is no proof of exit: a persistent container keeps its processes.
             closed = tracked('proc_closed', env_ref=SimpleNamespace(), pid_scope='sandbox')
             process_registry.settle_env_closed(closed.env_ref)
             out['environment_closed'] = await send('s15')
             process_registry._finished.pop(closed.id)
-            process_registry.recovery_gaps.clear()
+            reconcile()
 
             # Its reader finishes a scoped job on the first signal, before the scope has stopped.
             scoped, loop = tracked('proc_scoped', systemd_unit='u.scope'), asyncio.get_running_loop()
@@ -219,8 +223,18 @@ async def probe():
             whole = (home / 'processes.json').read_text()
             (home / 'processes.json').write_text('{}')
             out['checkpoint_torn'] = await send('s15')
+            (home / 'processes.json').write_text(json.dumps([{'session_id': 'proc_nopid', 'owner_session_id': sibling}]))
+            out['no_pid'] = await send('s15')
             (home / 'processes.json').write_text(whole)
             log.with_suffix('.exit').write_text('0')
+            # A sandbox job of that interpreter: this one's own write keeps its row; then only the loss is on disk.
+            boxed = tracked('proc_boxed', registry=worker, pid=os.getpid(), pid_scope='sandbox')
+            worker._write_checkpoint()
+            process_registry._write_checkpoint()
+            out['worker_sandbox_job'] = await send('s15')
+            worker._finish_exited(boxed, -1, reason='lost', source='env_closed')
+            out['worker_loss'] = [await send('s15'), 'proc_boxed' in process_registry.recovery_gaps]
+            (home / 'processes.unrecovered.json').unlink()
             out['proven_ends'] = await send('s15')
 
             # Conditions, identity and ordinary input.

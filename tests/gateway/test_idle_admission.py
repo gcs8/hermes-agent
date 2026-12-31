@@ -10,6 +10,7 @@ import threading
 import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import child_env
+from tools.user_device.routes import UNANSWERED_PREFIX
 
 
 def test_submit_if_idle_decides_ownership_at_admission(tmp_path):
@@ -36,6 +37,7 @@ def test_submit_if_idle_decides_ownership_at_admission(tmp_path):
         'watch_queued': 'target_busy', 'watch_routing': [0, 'target_busy'], 'watch_refused': [1, 'target_busy'],
         'watch_gone': 'admitted', 'lost': 'project_busy', 'lost_record_expired': 'project_busy',
         'environment_closed': 'project_busy', 'scope_stopping': 'project_busy', 'worker_job': 'project_busy',
+        'worker_sandbox_job': 'project_busy', 'worker_loss': ['project_busy', False], 'no_pid': 'project_busy',
         'checkpoint_torn': 'ownership_unknown', 'proven_ends': 'admitted', 'after_reset': 'project_mismatch',
         'wrong_project': 'project_mismatch', 'not_local': 'unsupported_session',
         'wrong_seq': 'sequence_mismatch', 'bad_params': ['invalid_params'] * 5,
@@ -138,19 +140,22 @@ def test_an_older_checkpoint_snapshot_never_overwrites_a_handoff(tmp_path, monke
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX sandbox shell')
-@pytest.mark.parametrize('trap, reached, status, unresolved', [
-    ('', True, 'killed', False), ("trap '' TERM; ", True, 'killed', True), ('', False, 'error', False)])
-def test_a_sandbox_kill_is_proven_or_stays_unresolved(tmp_path, monkeypatch, trap, reached, status, unresolved):
+@pytest.mark.parametrize('trap, refusal, status, unresolved', [
+    ('', None, 'killed', False), ("trap '' TERM; ", None, 'killed', True), ('', 'refused', 'error', False),
+    ('', UNANSWERED_PREFIX, 'error', True)])
+def test_a_sandbox_kill_is_proven_or_stays_unresolved(tmp_path, monkeypatch, trap, refusal, status, unresolved):
     from terminal_backends.process_registry import ProcessRegistry
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
 
     class Shell:
-        answers = True
+        refusal, done = None, False
 
         def execute(self, script, **_kwargs):
-            if not self.answers:
-                return {'returncode': 126, 'output': 'refused'}
-            done = subprocess.run(['bash', '-c', script], capture_output=True, text=True, cwd=tmp_path, check=False)
+            kill = script.startswith('kill')
+            assert not kill or self.done or registry.recovery_gaps, 'signalled before it was unresolved'
+            if self.refusal:
+                return {'returncode': 126, 'output': self.refusal}
+            done = subprocess.run(['sh' if kill else 'bash', '-c', script], capture_output=True, text=True, cwd=tmp_path, check=False)
             return {'returncode': done.returncode, 'output': done.stdout}
 
         def not_run(self, reply):
@@ -160,11 +165,11 @@ def test_a_sandbox_kill_is_proven_or_stays_unresolved(tmp_path, monkeypatch, tra
     session = registry.spawn_via_env(env, trap + 'echo > ready; for _ in {1..300}; do sleep 0.1; done')
     try:
         (tmp_path / 'ready').read_text()  # returns once the trap is installed
-        env.answers = reached
+        env.refusal = refusal
         assert registry.kill_process(session.id)['status'] == status
         assert (session.id in registry.recovery_gaps) is unresolved
-        assert (session.id in registry._running) is not reached
+        assert (session.id in registry._running) is bool(refusal)
     finally:
         session.exited = True
-        env.answers = True
+        env.refusal, env.done = None, True
         env.execute(f'kill -9 -- -{session.pid}')
