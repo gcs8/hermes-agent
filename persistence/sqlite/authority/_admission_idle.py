@@ -66,10 +66,11 @@ def _state(conn, session_id: str, evidence: IdleEvidence) -> IdleState:
     workers = [LiveWork(row["execution_id"], "worker", row["status"], row["session_id"], row["session_id"])
                for row in conn.execute("SELECT execution_id, session_id, status FROM worker_executions "
                                        "WHERE status IN ('registered','running','unknown')")]
+    ended = conn.execute("SELECT COUNT(*) FROM worker_executions WHERE status='terminal'").fetchone()[0]
     owed = _owed(conn, {item.work_id for item in evidence.work})
     return decide_idle(project_id=target_project(session_id, tip, lambda sid: _row(conn, sid)), latest_seq=latest or 0,
                        pending=pending, work=(*workers, *evidence.work, *owed), members=members,
-                       link_of=lambda sid: _link(conn, sid), evidence=evidence)
+                       link_of=lambda sid: _link(conn, sid), evidence=evidence, ended_workers=ended)
 
 
 def check_idle(conn, session_id: str, idle: IdleAdmission) -> None:

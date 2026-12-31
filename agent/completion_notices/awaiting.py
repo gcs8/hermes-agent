@@ -76,7 +76,8 @@ def take_ready(queue, timeout: float, *, skip=None, select=None) -> list:
             queue.queue.extend(rest)
             queue.not_full.notify_all()
             _adjust((_owner(e) for e in events), +1)
-            held_events.extend(events)
+            with _in_flight_lock:
+                held_events.extend(events)
             for evt in events:
                 mark_copy_held(completion_copy_id(evt))
     return events

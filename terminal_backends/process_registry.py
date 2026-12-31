@@ -1121,7 +1121,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session lock (like kill_process's commit) so the check-and-write is atomic against other finishers."""
         with session._lock:
             recorded = session.mark_exited(exit_code, reason, source)
-        if recorded and reason == "lost" and source != "env_closed":  # a closed environment ended its processes
+        if recorded and reason == "lost":  # a closed environment is no proof either: a persistent container runs on
             self._note_unresolved(session, "lost")
         self._move_to_finished(session)
         return recorded
@@ -1651,6 +1651,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
+        if session.systemd_unit:  # from before the first signal: its reader can finish the job while the scope still stops
+            session._scope_stop_pending = True
+            self._note_unresolved(session, "scope")
         if session.exited:
             # A double-forked descendant may still be alive in the systemd scope even
             # though the main process exited — stop the scope to reap survivors.
@@ -1762,7 +1765,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # leaves Git Bash descendants behind.
             self._terminate_host_pid(session.process.pid, session.host_start_time)
         elif session.env_ref and session.pid:
-            session.env_ref.execute(f"kill -- -{session.pid} 2>/dev/null || kill {session.pid} 2>/dev/null", cwd="/", timeout=5)
+            return self._kill_in_env(session)
         elif session.detached and session.pid_scope == "host" and session.pid:
             # Same fate as poll/list: a gone or reused PID means our process is
             # gone — never tree-kill the stranger — but a live PID with an

@@ -80,6 +80,7 @@ class AdmissionReadsMixin:
         return decide_idle(
             project_id=target_project(session_id, tip, self._session_link), members=members, evidence=evidence,
             work=(*workers, *evidence.work, *self._owed_work({item.work_id for item in evidence.work})),
+            ended_workers=sum(w["status"] == "terminal" for w in authority["workers"].values()),
             latest_seq=max((r["seq"] for r in rows.session_rows(authority, session_id) if r["status"] == "terminal"), default=0),
             pending=any(r["target_session_id"] in members and r["status"] in _PENDING for r in authority["admissions"].values()),
             link_of=lambda sid: self._conversation(authority, sid))

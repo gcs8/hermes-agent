@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 from agent.redact import redact_sensitive_text
 from gateway.systemd_scope import _stop_systemd_unit
 from hermes_constants import hermes_home_key
+from terminal_backends.process_registry_output_log import recorded_exit_code
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
@@ -68,15 +69,15 @@ class ProcessCheckpointMixin:
             logger.warning("Could not record unrecovered background processes", exc_info=True)
 
     def _note_unresolved(self, session, reason: str, *, ended: bool = False) -> None:
-        """Record a tracked job as lost (``lost``) or its scope as not stopped (``scope``) before its record can
-        expire. ``ended`` withdraws a scope entry once the scope did stop; nothing withdraws a lost one but the operator."""
+        """Record a tracked job as lost (``lost``), killed without proof (``stop``) or its scope as not stopped (``scope``)
+        before its record can expire. ``ended`` withdraws a scope entry once it did stop; only the operator withdraws the rest."""
         from terminal_backends.process_registry import _checkpoint_path  # health: allow PLC0415 -- process_registry imports this module
-        if session.sandbox_key:
-            return  # a hosted agent's job is never recorded in this host's home; its live record still holds
-        if not ended:
-            self._save_gaps(_checkpoint_path(), [_gap({
-                "session_id": session.id, "origin_session_id": session.origin_session_id,
-                "owner_session_id": session.owner_session_id}, reason)])
+        gap = _gap({"session_id": session.id, "origin_session_id": session.origin_session_id,
+                    "owner_session_id": session.owner_session_id}, reason)
+        if session.sandbox_key and not ended:  # a hosted agent's job is never recorded in this host's home, only in memory
+            self.recovery_gaps[session.id] = gap
+        elif not ended:
+            self._save_gaps(_checkpoint_path(), [gap])
         elif self.recovery_gaps.get(session.id, {}).get("reason") == reason:
             self._save_gaps(_checkpoint_path(), [], ended=session.id)
 
@@ -142,14 +143,20 @@ class ProcessCheckpointMixin:
         the process is alive (same start time) or its recorded exit is waiting to be read."""
         from pathlib import Path
         from terminal_backends.process_registry_output_log import _exit_path, adoptable_log
-        try:
-            on_disk = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            return []
-        return [entry for entry in on_disk if isinstance(entry, dict) and entry.get("session_id") not in known
+        return [entry for entry in _read_entries(path)[0] if entry["session_id"] not in known
                 and (log := adoptable_log(entry.get("output_log"))) and Path(log).exists()
                 and (_exit_path(log).exists() or self._detached_host_fate(
                     entry.get("pid"), entry.get("host_start_time")) == "running")]
+
+    def untracked_jobs(self, home) -> tuple[list[dict[str, Any]], bool]:
+        """``(jobs, whole)``: what other interpreters on ``home`` (its managed workers) left in its checkpoint and this
+        registry has not adopted, less those that ended with no notice due, and whether the file could be read. Does I/O."""
+        registry: Any = self
+        entries, whole = _read_entries(home / "processes.json")
+        return [entry for entry in entries if entry["session_id"] not in {*registry._running, *registry._finished} and (
+            entry.get("notify_on_complete") if entry.get("output_log") and recorded_exit_code(entry["output_log"]) is not None
+            else entry.get("pid_scope") != "host" or self._detached_host_fate(
+                entry.get("pid"), entry.get("host_start_time")) == "running")], whole
 
     def recover_from_checkpoint(self) -> int:
         """On gateway startup, probe PIDs from the checkpoint file; returns how many

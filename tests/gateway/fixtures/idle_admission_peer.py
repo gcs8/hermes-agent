@@ -23,7 +23,8 @@ async def probe():
     from hermes_cli import projects_db, web_server
     from hermes_cli.dashboard_auth.ws_tickets import mint_ticket
     from persistence.conversation.sessions import NewSession, SessionLineageKind
-    from terminal_backends.process_registry import process_registry
+    from terminal_backends import process_registry as module
+    from terminal_backends.process_registry import ProcessSession, process_registry
     from tests.gateway.fixtures.local_recovery_probe import rpc
     from tools.process_registry_handoff import handoff_process
     from websockets.asyncio.client import connect
@@ -178,16 +179,49 @@ async def probe():
             out['watch_gone'] = await send('s14')
 
             # A job its backend lost holds past its notice and its record, until the operator settles it.
-            lost = job(sibling)
+            def tracked(key, **fields):  # a record only: a simulated loss leaves nothing running
+                registry = fields.pop('registry', process_registry)
+                registry._running[key] = ProcessSession(id=key, command=SECRET, owner_session_id=sibling, origin_session_id=sibling, **fields)
+                return registry._running[key]
+
+            lost = tracked('proc_lost')
             process_registry._finish_exited(lost, -1, reason='lost', source='backend_lost')
             out['lost'] = await send('s15')
             process_registry._finished.pop(lost.id)
             out['lost_record_expired'] = await send('s15')
             process_registry.recovery_gaps.clear()
-            lost.completion_reason = 'killed'  # its reader may still file the record again
-            closed = job(sibling)
-            process_registry._finish_exited(closed, -1, reason='lost', source='env_closed')
+            # A closed environment is no proof of exit: a persistent container keeps its processes.
+            closed = tracked('proc_closed', env_ref=SimpleNamespace(), pid_scope='sandbox')
+            process_registry.settle_env_closed(closed.env_ref)
             out['environment_closed'] = await send('s15')
+            process_registry._finished.pop(closed.id)
+            process_registry.recovery_gaps.clear()
+
+            # Its reader finishes a scoped job on the first signal, before the scope has stopped.
+            scoped, loop = tracked('proc_scoped', systemd_unit='u.scope'), asyncio.get_running_loop()
+            originals = process_registry._signal_kill, module._stop_systemd_unit
+
+            def signalled(session, consume_output):
+                process_registry._finish_exited(session, 0)
+                out['scope_stopping'] = asyncio.run_coroutine_threadsafe(send('s15'), loop).result(30)
+            process_registry._signal_kill, module._stop_systemd_unit = signalled, lambda unit: True
+            await asyncio.to_thread(process_registry.kill_process, scoped.id)
+            process_registry._signal_kill, module._stop_systemd_unit = originals
+
+            # A job another interpreter on this home left in the checkpoint, before this one adopts it.
+            log = home / 'logs' / 'process-output' / 'proc_worker.log'
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.touch()
+            worker = module.ProcessRegistry()
+            tracked('proc_worker', registry=worker, pid=os.getpid(), output_log=str(log))
+            worker._write_checkpoint()
+            out['worker_job'] = await send('s15')
+            whole = (home / 'processes.json').read_text()
+            (home / 'processes.json').write_text('{}')
+            out['checkpoint_torn'] = await send('s15')
+            (home / 'processes.json').write_text(whole)
+            log.with_suffix('.exit').write_text('0')
+            out['proven_ends'] = await send('s15')
 
             # Conditions, identity and ordinary input.
             read = (await state())['latest_completed_seq']

@@ -66,9 +66,9 @@ def _process(session, *, kind='process'):
 
 def _lost(registry, seen):
     """Jobs never proven ended, delivered notice or not: lost by their backend, left in a scope that did not stop,
-    or recorded as unresolved, which outlives the job's record and a restart. A closed environment ended its own."""
+    or recorded as unresolved, which outlives the job's record and a restart."""
     for session in list(registry._finished.values()):
-        if session._scope_stop_pending or (session.completion_reason == 'lost' and session.termination_source != 'env_closed'):
+        if session._scope_stop_pending or session.completion_reason == 'lost':
             seen = seen | {session.id}
             yield replace(_process(session, kind='lost_process'), state='unknown')
     for gap in list(registry.recovery_gaps.values()):
@@ -80,11 +80,11 @@ def _lost(registry, seen):
 def _notices(runner, registry):
     """Wakes whose turn is not admitted yet: queued, taken off the queue by a consumer that still holds them,
     or an exit its watcher has not delivered."""
-    from agent.completion_notices.awaiting import held_events
+    from agent.completion_notices.awaiting import _in_flight_lock, held_events
     background = sys.modules.get('agent.subagents.background')
     records = background._records if background is not None else {}
     queue = registry.completion_queue
-    with queue.mutex:  # memory only, as every holder of it; a consumer marks what it takes under it
+    with queue.mutex, _in_flight_lock:  # memory only, as every holder of it; a consumer marks what it takes under it
         events = [evt for evt in (*queue.queue, *held_events) if isinstance(evt, dict)]
         held = list(background._held_copies) if background is not None else []
     for evt in events:
@@ -182,12 +182,14 @@ def _profile(authority):
     return registry.profile_name(authority) if registry is not None else None
 
 
-def _read(authority, ref, unsupported, elsewhere=None, inferred=None):
+def _read(authority, ref, unsupported, elsewhere=None, inferred=None, *, untracked=(), torn=False, ended=None):
     if unsupported:
         raise AuthorityRefusal('unsupported_session', detail=unsupported)
     work, gap = live_work(authority)
-    return IdleEvidence(work=tuple(work), busy=_busy(authority, ref), gap=gap, elsewhere=elsewhere or {},
-                        inferred=inferred or {})
+    if torn:
+        gap = 'the background process checkpoint is unreadable'
+    return IdleEvidence(work=(*work, *untracked), busy=_busy(authority, ref), gap=gap, elsewhere=elsewhere or {},
+                        inferred=inferred or {}, ended_workers=ended)
 
 
 def _prove(authority, ref, unsupported):
@@ -202,6 +204,12 @@ def _prove(authority, ref, unsupported):
     process_registry._any_running(lambda session: False)  # an adopted process that ended unseen is not live work
     elsewhere, inferred = {}, {}
     store = authority_persistence(authority)
+    # Counted before the read: a worker that ends later may leave a job this read missed, and the write refuses.
+    ended = store.admissions.idle_state(session_id=ref.session_id, evidence=IdleEvidence()).ended_workers
+    found, whole = process_registry.untracked_jobs(store.scope.profile_dir)
+    read = partial(read, torn=not whole, ended=ended, untracked=[
+        LiveWork(job['session_id'], 'process', 'running', str(job.get('owner_session_id') or ''),
+                 str(job.get('origin_session_id') or ''), tuple(job.get('handoffs') or ())) for job in found])
     state = store.admissions.idle_state(session_id=ref.session_id, evidence=read())
     unknown = {view.work.owner_session_id for view in state.work if view.relation == 'unknown'} - {''}
     for link in store.admissions.conversation_links(sorted(unknown)).values():

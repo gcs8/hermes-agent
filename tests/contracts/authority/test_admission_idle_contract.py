@@ -170,6 +170,19 @@ def test_a_child_result_or_resume_the_ledger_still_owes_holds_its_parent(backend
     assert _send(store, epoch)[1]
 
 
+def test_a_worker_that_ends_after_the_owner_looked_for_its_jobs_holds(backend, scope_a):
+    """A worker's jobs reach the owner through a file, read before the write: one written since is unread."""
+    store = backend.open(scope_a)
+    epoch = _seed(store)
+    looked = IdleEvidence(ended_workers=store.admissions.idle_state(session_id=TARGET, evidence=IdleEvidence()).ended_workers)
+    worker = dict(epoch=epoch, execution_id="w-1", session_id=OTHER, generation=store.sessions.get(OTHER).runtime_generation)
+    store.worker_executions.register(**worker, kind="child", adoption_secret="sec")
+    store.worker_executions.finish(**worker, sequence=1)
+    assert _refused(store, epoch, evidence=looked) == ("ownership_unknown", "a worker ended during the check")
+    again = store.admissions.idle_state(session_id=TARGET, evidence=IdleEvidence()).ended_workers
+    assert _send(store, epoch, evidence=IdleEvidence(ended_workers=again))[1]
+
+
 @pytest.mark.parametrize("ended, kind, admitted", [("compression", SessionLineageKind.NONE, True), ("session_reset", SessionLineageKind.RESET, False)])
 def test_the_project_is_read_from_the_segment_the_turn_writes_to(backend, scope_a, ended, kind, admitted):
     store = backend.open(scope_a)

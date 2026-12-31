@@ -35,7 +35,8 @@ def test_submit_if_idle_decides_ownership_at_admission(tmp_path):
         'side_job': 'target_busy', 'undelivered': 'target_busy', 'delivered': 'admitted',
         'watch_queued': 'target_busy', 'watch_routing': [0, 'target_busy'], 'watch_refused': [1, 'target_busy'],
         'watch_gone': 'admitted', 'lost': 'project_busy', 'lost_record_expired': 'project_busy',
-        'environment_closed': 'admitted', 'after_reset': 'project_mismatch',
+        'environment_closed': 'project_busy', 'scope_stopping': 'project_busy', 'worker_job': 'project_busy',
+        'checkpoint_torn': 'ownership_unknown', 'proven_ends': 'admitted', 'after_reset': 'project_mismatch',
         'wrong_project': 'project_mismatch', 'not_local': 'unsupported_session',
         'wrong_seq': 'sequence_mismatch', 'bad_params': ['invalid_params'] * 5,
         's12': 'admitted', 'replay_while_busy': 'admitted', 'replay_other_condition': 'admission_conflict',
@@ -134,3 +135,36 @@ def test_an_older_checkpoint_snapshot_never_overwrites_a_handoff(tmp_path, monke
     go.set()
     older.join(10)
     assert [entry['owner_session_id'] for entry in json.loads((tmp_path / 'processes.json').read_text())] == ['lead']
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX sandbox shell')
+@pytest.mark.parametrize('trap, reached, status, unresolved', [
+    ('', True, 'killed', False), ("trap '' TERM; ", True, 'killed', True), ('', False, 'error', False)])
+def test_a_sandbox_kill_is_proven_or_stays_unresolved(tmp_path, monkeypatch, trap, reached, status, unresolved):
+    from terminal_backends.process_registry import ProcessRegistry
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+
+    class Shell:
+        answers = True
+
+        def execute(self, script, **_kwargs):
+            if not self.answers:
+                return {'returncode': 126, 'output': 'refused'}
+            done = subprocess.run(['bash', '-c', script], capture_output=True, text=True, cwd=tmp_path, check=False)
+            return {'returncode': done.returncode, 'output': done.stdout}
+
+        def not_run(self, reply):
+            return reply['returncode'] == 126
+    registry, env = ProcessRegistry(), Shell()
+    os.mkfifo(tmp_path / 'ready')
+    session = registry.spawn_via_env(env, trap + 'echo > ready; for _ in {1..300}; do sleep 0.1; done')
+    try:
+        (tmp_path / 'ready').read_text()  # returns once the trap is installed
+        env.answers = reached
+        assert registry.kill_process(session.id)['status'] == status
+        assert (session.id in registry.recovery_gaps) is unresolved
+        assert (session.id in registry._running) is not reached
+    finally:
+        session.exited = True
+        env.answers = True
+        env.execute(f'kill -9 -- -{session.pid}')

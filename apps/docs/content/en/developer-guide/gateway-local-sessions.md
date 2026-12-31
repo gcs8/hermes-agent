@@ -120,7 +120,8 @@ the original receipt. A gateway without the method answers `-32601`; never fall 
 conversation, project and handoffs, never what it runs. It is advice and can be stale on arrival.
 
 Background processes the gateway could neither re-adopt nor prove ended (jobs in a sandbox at a restart,
-a malformed `processes.json`, a job its backend lost, a systemd scope that did not stop) stay listed in `processes.unrecovered.json` in the agent's
+a malformed `processes.json`, a job lost by its backend or left in a closed environment, a stop that
+proved nothing) stay listed in `processes.unrecovered.json` in the agent's
 home and keep holding. Delete that file and restart once you know they no longer run.
 
 ## Deliberate behavior change: shared operator access
