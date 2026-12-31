@@ -4,13 +4,16 @@ whether the target has unfinished work (``persistence.authority.idle`` holds the
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Mapping, Sequence
 
 from persistence.authority.idle import (
     ConversationLink, IdleAdmission, IdleEvidence, IdleState, LiveWork, SessionLink, conversation_link, decide_idle,
-    require_idle)
+    owed_reports, require_idle, target_project)
 
+from ._local import local_physical_target
 from ._runtime import _session
+from .subagents import OWED_SQL, UNIT_SQL
 
 __all__ = ["check_idle", "conversation_links", "read_idle_state"]
 
@@ -24,22 +27,36 @@ def _config(raw: Any) -> Mapping[str, Any]:
     return config if isinstance(config, dict) else {"_delegate_from": True}
 
 
-def _link(conn, session_id: str) -> ConversationLink | None:
-    def row_of(sid: str) -> SessionLink | None:
-        row = conn.execute("SELECT id, parent_session_id, source, model_config, end_reason, project_id, cwd "
-                           "FROM sessions WHERE id=?", (sid,)).fetchone()
-        return None if row is None else SessionLink(
-            row["id"], row["parent_session_id"], row["source"], _config(row["model_config"]), row["end_reason"],
-            row["project_id"], row["cwd"])
+def _row(conn, sid: str) -> SessionLink | None:
+    row = conn.execute("SELECT id, parent_session_id, source, model_config, end_reason, project_id, cwd "
+                       "FROM sessions WHERE id=?", (sid,)).fetchone()
+    return None if row is None else SessionLink(
+        row["id"], row["parent_session_id"], row["source"], _config(row["model_config"]), row["end_reason"],
+        row["project_id"], row["cwd"])
 
+
+def _link(conn, session_id: str) -> ConversationLink | None:
     def admitted(sid: str) -> bool:
         return conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id=? LIMIT 1", (sid,)).fetchone() is not None
-    return conversation_link(session_id, row_of, admitted)
+    return conversation_link(session_id, lambda sid: _row(conn, sid), admitted)
+
+
+def _owed(conn, seen) -> list[LiveWork]:
+    """Child results and promised automatic resumes the ledger still owes, on this transaction."""
+    reports = conn.execute("SELECT delegation_id, state, COALESCE(NULLIF(parent_session_id,''), origin_session_id), "
+                           "completed_at, delivery_claimed_at FROM async_delegations WHERE delivery_state='pending'")
+    resumes = conn.execute(  # through its unit's parent, else its own session, which names its delegator
+        "SELECT subagent_id, state, COALESCE((SELECT NULLIF(parent_session_id,'') FROM async_delegations "
+        f"WHERE delegation_id={UNIT_SQL}), json_extract(record_json, '$.session_id')) AS owner FROM resumable_subagents "
+        f"WHERE state IN ('claimed','resumable','expired') AND {OWED_SQL}")
+    return [*owed_reports((tuple(row) for row in reports), seen, time.time()),
+            *(LiveWork(row[0], "subagent", row[1], row[2] or "", row[2] or "") for row in resumes)]
 
 
 def _state(conn, session_id: str, evidence: IdleEvidence) -> IdleState:
     from ..workers._runtime_workers import runtime_lineage
-    session = _session(conn, session_id)
+    _session(conn, session_id)
+    tip = local_physical_target(conn, session_id)
     members = frozenset(runtime_lineage(conn, session_id))
     latest = conn.execute("SELECT MAX(seq) FROM session_admissions WHERE target_session_id=? AND status='terminal'",
                           (session_id,)).fetchone()[0]
@@ -49,9 +66,10 @@ def _state(conn, session_id: str, evidence: IdleEvidence) -> IdleState:
     workers = [LiveWork(row["execution_id"], "worker", row["status"], row["session_id"], row["session_id"])
                for row in conn.execute("SELECT execution_id, session_id, status FROM worker_executions "
                                        "WHERE status IN ('registered','running','unknown')")]
-    return decide_idle(project_id=session["project_id"], latest_seq=latest or 0, pending=pending,
-                       work=(*workers, *evidence.work), members=members, link_of=lambda sid: _link(conn, sid),
-                       evidence=evidence)
+    owed = _owed(conn, {item.work_id for item in evidence.work})
+    return decide_idle(project_id=target_project(session_id, tip, lambda sid: _row(conn, sid)), latest_seq=latest or 0,
+                       pending=pending, work=(*workers, *evidence.work, *owed), members=members,
+                       link_of=lambda sid: _link(conn, sid), evidence=evidence)
 
 
 def check_idle(conn, session_id: str, idle: IdleAdmission) -> None:

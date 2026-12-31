@@ -155,6 +155,40 @@ async def probe():
             process_registry.completion_queue.queue.clear()
             out['delivered'] = await send('s11')
 
+            # A watch match outlives its process, and holds while the gateway's watcher is still routing it.
+            watched = job(target)
+            await end(watched)
+            queue, routing, answer = process_registry.completion_queue, asyncio.Event(), asyncio.Event()
+            queue.put({**process_registry._watch_event_base(watched), 'type': 'watch_match', 'pattern': 'READY', 'output': SECRET})
+            out['watch_queued'] = await send('s14')
+
+            async def refuse(text, evt, **kwargs):
+                routing.set()
+                await answer.wait()
+                return False
+            runner._inject_watch_notification = refuse
+            drain = asyncio.create_task(runner._drain_watch_notifications(queue))
+            await asyncio.wait_for(routing.wait(), 30)
+            out['watch_routing'] = [queue.qsize(), await send('s14')]
+            answer.set()
+            await asyncio.wait_for(drain, 30)
+            out['watch_refused'] = [queue.qsize(), await send('s14')]
+            del runner._inject_watch_notification
+            queue.queue.clear()
+            out['watch_gone'] = await send('s14')
+
+            # A job its backend lost holds past its notice and its record, until the operator settles it.
+            lost = job(sibling)
+            process_registry._finish_exited(lost, -1, reason='lost', source='backend_lost')
+            out['lost'] = await send('s15')
+            process_registry._finished.pop(lost.id)
+            out['lost_record_expired'] = await send('s15')
+            process_registry.recovery_gaps.clear()
+            lost.completion_reason = 'killed'  # its reader may still file the record again
+            closed = job(sibling)
+            process_registry._finish_exited(closed, -1, reason='lost', source='env_closed')
+            out['environment_closed'] = await send('s15')
+
             # Conditions, identity and ordinary input.
             read = (await state())['latest_completed_seq']
             out['wrong_project'] = await send('s12', expected_project_id=elsewhere)
@@ -216,6 +250,15 @@ async def probe():
             out['two_senders'] = sum('result' in reply for reply in both)
             await settled(target)
             await end(unrelated)
+
+            # A reset puts a new conversation behind the same id; what the caller read is the old one.
+            seq = (await state())['latest_completed_seq']
+            current = (await rpc(ws, 'session.resume', session_id=target))['result']
+            reset = await rpc(ws, 'session.mutate', session_id=target, request_id='reset', operation='reset', payload={},
+                              expected_revision=current['revision'],
+                              expected_generation=store.sessions.get(target).runtime_generation)
+            assert reset['result']['target_session_id'] != target, reset
+            out['after_reset'] = await send('s16', after_seq=seq)
             out['ran'] = [row.request_id for row in store.admissions.list(session_id=target, pending_only=False)]
     finally:
         for process in jobs:

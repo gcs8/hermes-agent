@@ -28,6 +28,8 @@ import threading
 # sees each event either queued or held, never neither. Decrements (release) happen only after any requeue.
 _in_flight: collections.Counter = collections.Counter()
 _in_flight_lock = threading.Lock()  # always taken after the queue mutex, never before
+# The dequeued-but-unrouted events themselves, under the same rules (read by ``gateway.session_idle_admission``).
+held_events: list = []
 
 
 def _owner(evt) -> str:
@@ -74,6 +76,7 @@ def take_ready(queue, timeout: float, *, skip=None, select=None) -> list:
             queue.queue.extend(rest)
             queue.not_full.notify_all()
             _adjust((_owner(e) for e in events), +1)
+            held_events.extend(events)
             for evt in events:
                 mark_copy_held(completion_copy_id(evt))
     return events
@@ -84,8 +87,20 @@ def release(events) -> None:
     if events:
         from agent.subagents.background import completion_copy_id, unmark_copy_held
         _adjust((_owner(e) for e in events), -1)
+        done = {id(evt) for evt in events}
+        with _in_flight_lock:
+            held_events[:] = [evt for evt in held_events if id(evt) not in done]
         for evt in events:
             unmark_copy_held(completion_copy_id(evt))
+
+
+@contextlib.contextmanager
+def released_after(events):
+    """Hold ``events`` (already held by ``take_ready``) until the block has admitted, requeued or dropped each."""
+    try:
+        yield events
+    finally:
+        release(events)
 
 
 @contextlib.contextmanager

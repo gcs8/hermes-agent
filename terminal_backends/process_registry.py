@@ -1121,6 +1121,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session lock (like kill_process's commit) so the check-and-write is atomic against other finishers."""
         with session._lock:
             recorded = session.mark_exited(exit_code, reason, source)
+        if recorded and reason == "lost" and source != "env_closed":  # a closed environment ended its processes
+            self._note_unresolved(session, "lost")
         self._move_to_finished(session)
         return recorded
 
@@ -1735,14 +1737,14 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         except Exception as e:
             return {"status": "error", "error": str(e)}
 
-    @staticmethod
-    def _stop_scope(session: ProcessSession) -> bool:
+    def _stop_scope(self, session: ProcessSession) -> bool:
         """Stop the session's systemd scope: True when it has none or the stop worked. Every kill
         path stops the scope through here, so a failed stop always leaves it marked for retry."""
         if not session.systemd_unit:
             return True
         stopped = _stop_systemd_unit(session.systemd_unit)
         session._scope_stop_pending = not stopped
+        self._note_unresolved(session, "scope", ended=stopped)
         return stopped
 
     def _signal_kill(self, session: ProcessSession, consume_output: bool) -> Optional[dict]:

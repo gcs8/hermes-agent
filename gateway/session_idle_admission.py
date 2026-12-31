@@ -7,13 +7,13 @@ rules in ``persistence/authority/idle.py``), over the rows of that transaction a
 
 Lock order: the write lock is held while the registries are read, and registry code writes the store under its own
 locks (``ProcessRegistry._move_to_finished``). So nothing here takes a registry lock: each table is copied in one
-step, and tables are read in the direction work moves (running, then queued notices). What leaves memory leaves by
-committing an admission, which waits for this write. ``prompt.submit`` is unchanged and never calls any of this.
+step, and tables are read in the direction work moves (running, then queued notices, then lost jobs). What leaves
+memory leaves by committing an admission, which waits for this write. ``prompt.submit`` is unchanged and never calls any of this.
 """
 import asyncio
 import logging
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 
 from gateway.session_contract import SUBSCRIPTION_REQUIRED
@@ -23,6 +23,8 @@ from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
 
+# Completions and delegation results have their own rules; an overflow summary is addressed to no session.
+_OTHER_NOTICES = frozenset({'completion', 'async_delegation', 'watch_overflow_tripped', 'watch_overflow_released'})
 _SUBMIT_KEYS = frozenset({'session_id', 'text', 'submission_id', 'queued', 'expected_project_id', 'after_seq'})
 
 
@@ -62,23 +64,42 @@ def _process(session, *, kind='process'):
                     session.origin_session_id, tuple(session.handoffs))
 
 
+def _lost(registry, seen):
+    """Jobs never proven ended, delivered notice or not: lost by their backend, left in a scope that did not stop,
+    or recorded as unresolved, which outlives the job's record and a restart. A closed environment ended its own."""
+    for session in list(registry._finished.values()):
+        if session._scope_stop_pending or (session.completion_reason == 'lost' and session.termination_source != 'env_closed'):
+            seen = seen | {session.id}
+            yield replace(_process(session, kind='lost_process'), state='unknown')
+    for gap in list(registry.recovery_gaps.values()):
+        if gap['session_id'] not in seen:
+            yield LiveWork(gap['session_id'], 'lost_process', 'unknown', str(gap.get('owner_session_id') or ''),
+                           str(gap.get('origin_session_id') or ''))
+
+
 def _notices(runner, registry):
-    """Results whose turn is not admitted yet: queued, taken off the queue by a consumer that still holds them,
+    """Wakes whose turn is not admitted yet: queued, taken off the queue by a consumer that still holds them,
     or an exit its watcher has not delivered."""
+    from agent.completion_notices.awaiting import held_events
     background = sys.modules.get('agent.subagents.background')
     records = background._records if background is not None else {}
     queue = registry.completion_queue
     with queue.mutex:  # memory only, as every holder of it; a consumer marks what it takes under it
-        events = [evt for evt in queue.queue if isinstance(evt, dict)]
+        events = [evt for evt in (*queue.queue, *held_events) if isinstance(evt, dict)]
         held = list(background._held_copies) if background is not None else []
     for evt in events:
         if evt.get('type') == 'async_delegation' and not evt.get('_no_transport'):
             session = str(evt.get('parent_session_id') or '')
             yield LiveWork(str(evt.get('delegation_id') or ''), 'notice', 'queued', session, session)
+        elif evt.get('type', 'completion') not in _OTHER_NOTICES:
+            # A watch match, heartbeat or hook wake outlives its process, whatever that process's own notice setting.
+            work_id, session = str(evt.get('session_id') or ''), str(evt.get('parent_session_id') or '')
+            process = registry._running.get(work_id) or registry._finished.get(work_id)
+            yield LiveWork(work_id, 'notice', 'queued', process.owner_session_id if process else session, session)
     for delegation_id in held:
         session = str((records.get(delegation_id) or {}).get('parent_session_id') or '')
         yield LiveWork(delegation_id, 'notice', 'delivering', session, session)
-    exits = [str(evt.get('session_id') or '') for evt in events if evt.get('type') == 'completion']
+    exits = [str(evt.get('session_id') or '') for evt in events if evt.get('type', 'completion') == 'completion']
     exits += [str(watcher.get('session_id') or '') for watcher in list(registry.pending_watchers)]
     exits += list(getattr(runner, '_live_process_watchers', None) or ())
     exits += [session.id for session in list(registry._finished.values())  # exited, notice not queued yet
@@ -101,9 +122,7 @@ def live_work(authority):
     # Running before notices: an exit leaves the first table for the second.
     work += [_process(session) for session in list(process_registry._running.values())]
     work += _notices(runner, process_registry)
-    work += [LiveWork(gap['session_id'], 'lost_process', 'unknown', str(gap.get('owner_session_id') or ''),
-                      str(gap.get('origin_session_id') or ''))
-             for gap in list(process_registry.recovery_gaps.values())]
+    work += _lost(process_registry, {item.work_id for item in work if item.kind == 'process'})
     home = hermes_home_key(authority_persistence(authority).scope.profile_dir)
     unread = home not in process_registry.recovered_homes
     return work, 'background processes of the previous run are not recovered yet' if unread else None
@@ -186,20 +205,17 @@ def _prove(authority, ref, unsupported):
     state = store.admissions.idle_state(session_id=ref.session_id, evidence=read())
     unknown = {view.work.owner_session_id for view in state.work if view.relation == 'unknown'} - {''}
     for link in store.admissions.conversation_links(sorted(unknown)).values():
-        if link is not None and link.project_id is None and link.root not in inferred:
+        if link is not None and link.project_id is None and (link.root, link.cwd) not in inferred:
             known, project = _folder_project(link.cwd, _profile(authority))
             if known:
-                inferred[link.root] = project
+                inferred[link.root, link.cwd] = project
     for other in all_authorities(authority.runner):
         if other is authority or not unknown:
             continue
         for sid, link in authority_persistence(other).admissions.conversation_links(sorted(unknown)).items():
-            if link is None:
-                continue
-            known, project = ((True, link.project_id or None) if link.project_id is not None
-                              else _folder_project(link.cwd, _profile(other)))
-            if known:
-                elsewhere[sid] = project
+            # A folder's project is not provable here: this write cannot see that chat move, so its job stays unknown.
+            if link is not None and link.project_id is not None:
+                elsewhere[sid] = link.project_id or None
     return partial(read, elsewhere, inferred)
 
 

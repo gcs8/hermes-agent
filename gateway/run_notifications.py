@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional, cast
 
-from agent.completion_notices.awaiting import release, take_ready
+from agent.completion_notices.awaiting import release, released_after, take_ready
 from agent.completion_notices.rendering import OPT_IN_WAKE_TYPES, WAKE_NOTICE_KINDS, should_surface_notification
 from agent.i18n import t
 from agent.retry_utils import jittered_backoff
@@ -721,37 +721,37 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         See #9290.
         """
         from gateway.run import _drain_gateway_watch_events, _format_gateway_process_notification
-        watch_events = _drain_gateway_watch_events(completion_queue)
-        for evt in watch_events:
-            next_retry_at = evt.get("_watch_next_retry_at")
-            if next_retry_at is not None and next_retry_at > time.monotonic():
-                # Backoff between refused injections: hold the event for a later drain tick
-                # instead of re-attempting admission every 2 s (#140899).
-                completion_queue.put(evt)
-                continue
-            scope = await completion_event_scope_or_refuse(self, evt, "watch notification")
-            if scope is None:
-                continue  # only this event: the rest of the batch still delivers
-            async with scope:
-                if not should_surface_notification(evt):
+        with released_after(_drain_gateway_watch_events(completion_queue, hold=True)) as watch_events:
+            for evt in watch_events:
+                next_retry_at = evt.get("_watch_next_retry_at")
+                if next_retry_at is not None and next_retry_at > time.monotonic():
+                    # Backoff between refused injections: hold the event for a later drain tick
+                    # instead of re-attempting admission every 2 s (#140899).
+                    completion_queue.put(evt)
                     continue
-                if self._load_background_notifications_mode() == "off" and evt.get("type") not in OPT_IN_WAKE_TYPES:
-                    continue
-                if evt.get("type") == "heartbeat":
-                    from gateway.session_automation import deliver_heartbeat
-                    delivered = await deliver_heartbeat(self, evt)
-                else:
-                    synth_text = _format_gateway_process_notification(evt)
-                    if not synth_text:
+                scope = await completion_event_scope_or_refuse(self, evt, "watch notification")
+                if scope is None:
+                    continue  # only this event: the rest of the batch still delivers
+                async with scope:
+                    if not should_surface_notification(evt):
                         continue
-                    try:
-                        delivered = await self._inject_watch_notification(synth_text, evt)
-                    except Exception:
-                        logger.exception("Watch notification injection error")
-                        delivered = False
-            # The original event: a requeued tick folds again from what is still queued.
-            if delivered is False:
-                self._requeue_refused_watch_event(completion_queue, evt)
+                    if self._load_background_notifications_mode() == "off" and evt.get("type") not in OPT_IN_WAKE_TYPES:
+                        continue
+                    if evt.get("type") == "heartbeat":
+                        from gateway.session_automation import deliver_heartbeat
+                        delivered = await deliver_heartbeat(self, evt)
+                    else:
+                        synth_text = _format_gateway_process_notification(evt)
+                        if not synth_text:
+                            continue
+                        try:
+                            delivered = await self._inject_watch_notification(synth_text, evt)
+                        except Exception:
+                            logger.exception("Watch notification injection error")
+                            delivered = False
+                # The original event: a requeued tick folds again from what is still queued.
+                if delivered is False:
+                    self._requeue_refused_watch_event(completion_queue, evt)
 
     @staticmethod
     def _requeue_refused_watch_event(completion_queue, evt: dict) -> None:

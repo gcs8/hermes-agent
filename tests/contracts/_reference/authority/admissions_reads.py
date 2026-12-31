@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from typing import Any, Callable, Mapping, Sequence
 
 from persistence.authority.admissions import AdmissionRecord, AdmissionResult, AdmissionWait, SteerEvidence, wait_view
-from persistence.authority.idle import ConversationLink, IdleEvidence, IdleState, LiveWork, SessionLink, conversation_link, decide_idle
+from persistence.authority.idle import ConversationLink, IdleEvidence, IdleState, LiveWork, SessionLink, conversation_link, decide_idle, owed_reports, target_project
 from persistence.core.canonical import canonical_json
 from persistence.core.errors import AuthorityRefusal, PermanentStoreError
 from session_rules.api_payloads import compacted_api_payload
@@ -15,6 +16,7 @@ from session_rules.automation import admits_identity
 
 from . import admissions_rows as rows
 from .admissions_results import load_result
+from .coordination_subagents import _owed
 
 _PENDING = ("queued", "started", "unknown")
 
@@ -50,20 +52,34 @@ class AdmissionReadsMixin:
     def _committed(self) -> dict[str, Any]:
         return self._state().snapshot
 
+    def _session_link(self, sid: str) -> SessionLink | None:
+        row: Any = self._tables().get("sessions", {}).get(sid)
+        return None if row is None else SessionLink(sid, row["parent_session_id"], row["source"], row["model_config"] or {},
+                                                    row["end_reason"], row.get("project_id"), row.get("cwd"))
+
+    def _owed_work(self, seen: set[str]) -> list[LiveWork]:
+        ledger: Any = self._tables().get("async_delegations", {})
+        found = owed_reports(((row["delegation_id"], row["state"], row["parent_session_id"] or row["origin_session_id"], row["completed_at"],
+                               row["delivery_claimed_at"]) for row in ledger.values() if row["delivery_state"] == "pending"), seen, time.time())
+        for row in self._tables().get("resumable_subagents", {}).values():
+            if row["state"] in ("claimed", "resumable", "expired") and _owed(row):
+                unit = ledger.get(str(row["document"].get("unit_id"))) or {}
+                owner = unit.get("parent_session_id") or row["document"].get("session_id") or ""
+                found.append(LiveWork(row["subagent_id"], "subagent", row["state"], owner, owner))
+        return found
+
     def _conversation(self, authority: Mapping[str, Any], session_id: str) -> ConversationLink | None:
-        def row_of(sid: str) -> SessionLink | None:
-            row: Any = self._tables().get("sessions", {}).get(sid)
-            return None if row is None else SessionLink(sid, row["parent_session_id"], row["source"], row["model_config"] or {},
-                                                        row["end_reason"], row.get("project_id"), row.get("cwd"))
-        return conversation_link(session_id, row_of, lambda sid: bool(rows.session_rows(authority, sid)))
+        return conversation_link(session_id, self._session_link, lambda sid: bool(rows.session_rows(authority, sid)))
 
     def _idle_state(self, authority: Mapping[str, Any], session_id: str, evidence: IdleEvidence) -> IdleState:
-        session = rows.require_session(self._tables(), session_id)
+        rows.require_session(self._tables(), session_id)
+        tip = rows.physical_target(self._backend, authority, self._tables(), session_id)
         members = frozenset(rows.runtime_lineage(self._backend, authority, self._tables(), session_id))
         workers = [LiveWork(w["execution_id"], "worker", w["status"], w["session_id"], w["session_id"])
                    for w in authority["workers"].values() if w["status"] in ("registered", "running", "unknown")]
         return decide_idle(
-            project_id=session.get("project_id"), members=members, work=(*workers, *evidence.work), evidence=evidence,
+            project_id=target_project(session_id, tip, self._session_link), members=members, evidence=evidence,
+            work=(*workers, *evidence.work, *self._owed_work({item.work_id for item in evidence.work})),
             latest_seq=max((r["seq"] for r in rows.session_rows(authority, session_id) if r["status"] == "terminal"), default=0),
             pending=any(r["target_session_id"] in members and r["status"] in _PENDING for r in authority["admissions"].values()),
             link_of=lambda sid: self._conversation(authority, sid))

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from ..core.errors import AuthorityRefusal
+from .coordination import DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_REPLAY_MAX_AGE_SECONDS
 
 __all__ = [
     "ConversationLink",
@@ -23,7 +24,9 @@ __all__ = [
     "conversation_link",
     "decide_idle",
     "hold_refusal",
+    "owed_reports",
     "require_idle",
+    "target_project",
 ]
 
 WorkRelation = Literal["target", "project", "unrelated", "unknown"]
@@ -46,13 +49,13 @@ class LiveWork:
 
 @dataclass(frozen=True, slots=True)
 class IdleEvidence:
-    """The owner's memory at the check. ``busy`` names target work the store cannot see (a settling turn, a compaction, a side agent); ``gap`` names a registry whose content is not known to be complete. ``elsewhere`` maps session ids proven to belong to another served profile's conversation to that conversation's project. ``inferred`` maps conversations with no stored project to the project their folder is in (``None``: no project)."""
+    """The owner's memory at the check. ``busy`` names target work the store cannot see (a settling turn, a compaction, a side agent); ``gap`` names a registry whose content is not known to be complete. ``elsewhere`` maps session ids proven to belong to another served profile's conversation to that conversation's stored project. ``inferred`` maps ``(conversation, folder)`` to the project that folder is in (``None``: no project), for conversations with no stored one: a conversation that moved since is unproved."""
 
     work: tuple[LiveWork, ...] = ()
     busy: str | None = None
     gap: str | None = None
     elsewhere: Mapping[str, str | None] = field(default_factory=dict)
-    inferred: Mapping[str, str | None] = field(default_factory=dict)
+    inferred: Mapping[tuple[str, str | None], str | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +145,25 @@ def conversation_link(session_id: str, row_of: Callable[[str], SessionLink | Non
     return ConversationLink(row.session_id, row.project_id, row.cwd) if admitted(row.session_id) else None
 
 
+def target_project(session_id: str, tip: str, row_of: Callable[[str], SessionLink | None]) -> str | None:
+    """The project stored on ``tip``, the segment ``session_id``'s next turn writes to. ``None``, which never matches, once a reset separates them: the caller's project and sequence were read from the conversation before it. A compression continuation is the same conversation."""
+    if tip != session_id:
+        here, there = (conversation_link(sid, row_of, lambda _root: True) for sid in (session_id, tip))
+        if here is None or there is None or here.root != there.root:
+            return None
+    row = row_of(tip)
+    return row.project_id if row is not None else None
+
+
+def owed_reports(rows: Iterable[tuple[str, str, str | None, float | None, float | None]], seen: Iterable[str], now: float) -> list[LiveWork]:
+    """The delegation ledger's ``pending`` rows, ``(id, state, parent session, completed_at, claimed_at)``, that still wake their parent, less the ``seen`` ones the owner reported. A claim is a delivery under way, not a delivered one. A result past the replay age with no live claim is history: the ledger never offers it again."""
+    known = set(seen)
+    return [LiveWork(work_id, "delegation" if completed_at is None else "notice", state, parent or "", parent or "")
+            for work_id, state, parent, completed_at, claimed_at in rows if work_id not in known
+            and (completed_at is None or completed_at >= now - DELEGATION_REPLAY_MAX_AGE_SECONDS
+                 or (claimed_at or 0) >= now - DELEGATION_CLAIM_STALE_SECONDS)]
+
+
 def _view(work: LiveWork, link_of: Callable[[str], ConversationLink | None], members: frozenset[str],
           project_id: str | None, evidence: IdleEvidence) -> WorkView:
     def link(session_id: str) -> ConversationLink | None:
@@ -157,9 +179,9 @@ def _view(work: LiveWork, link_of: Callable[[str], ConversationLink | None], mem
     if found is not None:
         project = found.project_id or None
         if found.project_id is None:
-            if found.root not in evidence.inferred:
+            if (found.root, found.cwd) not in evidence.inferred:
                 return WorkView(work, "unknown", found.root, None)
-            project = evidence.inferred[found.root]
+            project = evidence.inferred[found.root, found.cwd]
         conversation: str | None = found.root
     elif owner in evidence.elsewhere:
         project, conversation = evidence.elsewhere[owner], None

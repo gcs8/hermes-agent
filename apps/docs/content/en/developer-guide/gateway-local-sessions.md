@@ -108,7 +108,9 @@ text, expected_project_id, after_seq})` decides inside the admission's own datab
 the prompt only when the stored project matches, `after_seq` is the highest `sequence` of an ended
 admission (`0` when none), the session has no unfinished turn, and every live background process,
 delegation, subagent, side agent and undelivered result provably belongs to a conversation of
-another project (or of none). Its refusals admit nothing: `project_mismatch`, `sequence_mismatch`,
+another project (or of none). A child result or automatic resume still owed to the session holds until it is
+delivered or cancelled. A `/reset` puts a new conversation behind the same id, so that id answers
+`project_mismatch` from then on. Its refusals admit nothing: `project_mismatch`, `sequence_mismatch`,
 `target_busy`, `project_busy`, `ownership_unknown` (a job whose owner cannot be proven holds) and
 `unsupported_session` (messaging, API, scheduled and managed-worker sessions). An exact retry replays
 the original receipt. A gateway without the method answers `-32601`; never fall back to `prompt.submit`.
@@ -117,8 +119,8 @@ the original receipt. A gateway without the method answers `-32601`; never fall 
 `latest_completed_seq` and each live job's id, kind, state, starting session, current owner,
 conversation, project and handoffs, never what it runs. It is advice and can be stale on arrival.
 
-Background processes the gateway could neither re-adopt nor prove ended after a restart (jobs in a
-sandbox, an unreadable `processes.json`) stay listed in `processes.unrecovered.json` in the agent's
+Background processes the gateway could neither re-adopt nor prove ended (jobs in a sandbox at a restart,
+a malformed `processes.json`, a job its backend lost, a systemd scope that did not stop) stay listed in `processes.unrecovered.json` in the agent's
 home and keep holding. Delete that file and restart once you know they no longer run.
 
 ## Deliberate behavior change: shared operator access
