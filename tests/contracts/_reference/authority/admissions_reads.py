@@ -7,6 +7,7 @@ import sqlite3
 from typing import Any, Callable, Mapping, Sequence
 
 from persistence.authority.admissions import AdmissionRecord, AdmissionResult, AdmissionWait, SteerEvidence, wait_view
+from persistence.authority.idle import ConversationLink, IdleEvidence, IdleState, LiveWork, SessionLink, conversation_link, decide_idle
 from persistence.core.canonical import canonical_json
 from persistence.core.errors import AuthorityRefusal, PermanentStoreError
 from session_rules.api_payloads import compacted_api_payload
@@ -48,6 +49,30 @@ class AdmissionReadsMixin:
 
     def _committed(self) -> dict[str, Any]:
         return self._state().snapshot
+
+    def _conversation(self, authority: Mapping[str, Any], session_id: str) -> ConversationLink | None:
+        def row_of(sid: str) -> SessionLink | None:
+            row: Any = self._tables().get("sessions", {}).get(sid)
+            return None if row is None else SessionLink(sid, row["parent_session_id"], row["source"], row["model_config"] or {},
+                                                        row["end_reason"], row.get("project_id"), row.get("cwd"))
+        return conversation_link(session_id, row_of, lambda sid: bool(rows.session_rows(authority, sid)))
+
+    def _idle_state(self, authority: Mapping[str, Any], session_id: str, evidence: IdleEvidence) -> IdleState:
+        session = rows.require_session(self._tables(), session_id)
+        members = frozenset(rows.runtime_lineage(self._backend, authority, self._tables(), session_id))
+        workers = [LiveWork(w["execution_id"], "worker", w["status"], w["session_id"], w["session_id"])
+                   for w in authority["workers"].values() if w["status"] in ("registered", "running", "unknown")]
+        return decide_idle(
+            project_id=session.get("project_id"), members=members, work=(*workers, *evidence.work), evidence=evidence,
+            latest_seq=max((r["seq"] for r in rows.session_rows(authority, session_id) if r["status"] == "terminal"), default=0),
+            pending=any(r["target_session_id"] in members and r["status"] in _PENDING for r in authority["admissions"].values()),
+            link_of=lambda sid: self._conversation(authority, sid))
+
+    def idle_state(self, *, session_id: str, evidence: IdleEvidence) -> IdleState:
+        return self._idle_state(self._committed(), session_id, evidence)
+
+    def conversation_links(self, session_ids: Sequence[str]) -> Mapping[str, ConversationLink | None]:
+        return {sid: self._conversation(self._committed(), sid) for sid in session_ids}
 
     def find(self, *, principal_id: str, session_id: str, request_id: str) -> AdmissionRecord | None:
         key = (rows._bound_id(principal_id, 1), rows._bound_id(session_id, 2), rows._bound_id(request_id, 3))

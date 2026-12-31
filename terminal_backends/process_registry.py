@@ -164,6 +164,11 @@ class ProcessSession:
     watch_patterns: list[str] = field(default_factory=list)
     heartbeat_seconds: int = 0                  # 0 = off; else a "heartbeat" event every N s while running
     total_output_chars: int = 0                 # Chars ever ingested (the buffer is a rolling tail)
+    # Whose work this is: session-db ids, separate from routing (``parent_session_id`` follows the notice). Only an
+    # id bound to the spawning call counts; empty is unknown, never a guess from the process environment.
+    origin_session_id: str = ""                 # who started it; never changes
+    owner_session_id: str = ""                  # who owns it now
+    handoffs: list[dict[str, Any]] = field(default_factory=list)  # every ownership change, oldest first
     _heartbeat_last: float = field(default=0.0, repr=False)          # time of the last heartbeat (or spawn)
     _heartbeat_total_at_last: int = field(default=0, repr=False)     # total_output_chars at that moment
     _heartbeat_seq: int = field(default=0, repr=False)
@@ -241,9 +246,10 @@ _CHECKPOINT_FIELDS = (
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
-    "heartbeat_seconds", "persist_on_release", "output_log")
+    "heartbeat_seconds", "persist_on_release", "output_log",
+    "origin_session_id", "owner_session_id", "handoffs")
 _CHECKPOINT_DEFAULTS = {
-    f.name: ([] if f.name == "watch_patterns" else f.default)
+    f.name: ([] if f.name in ("watch_patterns", "handoffs") else f.default)
     for f in ProcessSession.__dataclass_fields__.values()
     if f.name in _CHECKPOINT_FIELDS
 }
@@ -306,6 +312,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self.on_output = None
         self.on_close = None
         self._heartbeat_thread: Optional[threading.Thread] = None
+        self._init_recovery_evidence()
 
     # ── heartbeat ───────────────────────────────────────────────────────────
     def arm_heartbeat(self, session: ProcessSession, seconds: int) -> int:
@@ -675,12 +682,14 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     @staticmethod
     def _new_session(command, task_id, owner_task_id, session_key, cwd, **extra) -> ProcessSession:
         from gateway.session_context import get_session_env
+        from gateway.session_context import bound_work_session  # health: allow PLC0415 -- lazy like the line above
         from terminal_backends.hosted_scope import current_sandbox_key
 
+        starter = bound_work_session()
         return ProcessSession(
             id=f"proc_{uuid.uuid4().hex[:12]}", command=command, task_id=task_id,
             owner_task_id=owner_task_id, session_key=session_key, cwd=cwd, sandbox_key=current_sandbox_key(),
-            parent_session_id=get_session_env("HERMES_SESSION_ID", ""),
+            parent_session_id=get_session_env("HERMES_SESSION_ID", ""), origin_session_id=starter, owner_session_id=starter,
             wsl_chain=_is_wsl_launcher_command(command),
             started_at=time.time(), **extra)
 
@@ -1131,8 +1140,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 # Keep the session tracked until its result is durable. A finite
                 # parent must not observe completion and exit during this write.
                 save_completed_result(session)
-                self._running.pop(session.id)
+            # Finished before not running: a reader without this lock always finds it in one of the two.
             self._finished[session.id] = session
+            if was_running:
+                self._running.pop(session.id)
         self._release_job_group(session)
         # Publishing closes the handles early: holding them until TTL pruning can exhaust the gateway's FDs. Finished
         # sessions read ``output_buffer``; a POSIX pipe reader still reading (kill, reconcile) may drop its unread tail.
@@ -1950,22 +1961,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                     if s.owner_task_id == owner_task_id and s.notify_on_complete
                     and s.exit_code is not None
                     and s.id not in self._completion_consumed and s.id not in self._poll_observed]
-
-    def transfer_ownership(self, session_id: str, *, from_owner: str, to_owner: str, to_task_id: str,
-                           to_session_key: str, note: str = "") -> Optional[ProcessSession]:
-        """Move a RUNNING process from one owner to another under the registry lock. Ownership is the ``owner_task_id``
-        field: completion notices are stamped from it at exit time and teardown kills by it, so flipping it here is the
-        whole transfer. Returns the session, or None when it is unknown, already exited, or not owned by ``from_owner``
-        (the caller must not report a transfer that did not happen)."""
-        session = self.get(session_id)
-        with self._lock:
-            if session is None or session.exited or session.owner_task_id != from_owner:
-                return None
-            session.owner_task_id = to_owner
-            session.task_id = to_task_id
-            session.session_key = to_session_key
-            session.handoff_note = note
-            return session
 
     def has_active_for_session(self, session_key: str, max_active_age: Optional[float] = None) -> bool:
         """Active processes for a gateway session key. Processes older than

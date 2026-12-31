@@ -28,9 +28,11 @@ from persistence.authority.admissions import (
     UnheldMedia,
 )
 from persistence.authority.admissions import AdmissionWait
+from persistence.authority.idle import ConversationLink, IdleAdmission, IdleEvidence, IdleState
 from persistence.core.errors import PermanentStoreError
 
 from .._backend import SQLiteStore, register_repository
+from . import _admission_idle as idle_rules
 from . import _admission_media as media
 from . import _admission_owner as owner
 from . import _admission_store as store
@@ -82,13 +84,14 @@ class SQLiteAdmissionRepository:
               api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None,
               hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None,
               resumes_hold: bool = False, inherits_hold_from: str | None = None,
-              hold_result: AdmissionHold | None = None) -> tuple[AdmissionRecord, bool]:
+              hold_result: AdmissionHold | None = None,
+              idle: IdleAdmission | None = None) -> tuple[AdmissionRecord, bool]:
         with refused():
             row, created = store.admit_session_input(
                 self._store.holder(), epoch=epoch, principal_id=principal_id, session_id=session_id,
                 request_id=request_id, payload=payload, intent=intent, gate=gate, replaces=replaces,
                 supersedes=supersedes, api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold,
-                resumes_hold=resumes_hold, inherits_hold_from=inherits_hold_from, hold_result=hold_result)
+                resumes_hold=resumes_hold, inherits_hold_from=inherits_hold_from, hold_result=hold_result, idle=idle)
         return _record(row), created
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None,
@@ -278,6 +281,14 @@ class SQLiteAdmissionRepository:
     def has_pending(self, *, session_ids: Sequence[str] = (), statuses: frozenset[str] | None = None) -> bool:
         with refused():
             return owner.has_pending(self._store.holder(), session_ids=tuple(session_ids), statuses=statuses)
+
+    def idle_state(self, *, session_id: str, evidence: IdleEvidence) -> IdleState:
+        with refused():
+            return idle_rules.read_idle_state(self._store.holder(), session_id=session_id, evidence=evidence)
+
+    def conversation_links(self, session_ids: Sequence[str]) -> Mapping[str, ConversationLink | None]:
+        with refused():
+            return idle_rules.conversation_links(self._store.holder(), session_ids)
 
     def ledger_busy(self, session_id: str, target: str) -> bool:
         with refused():

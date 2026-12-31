@@ -8,11 +8,45 @@ from typing import Any, Dict, List, Optional
 
 from agent.redact import redact_sensitive_text
 from gateway.systemd_scope import _stop_systemd_unit
+from hermes_constants import hermes_home_key
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
 
+def _gap(entry: dict[str, Any], reason: str) -> dict[str, Any]:
+    """A job recovery could neither re-adopt nor prove ended: ids only, never its command."""
+    return {"session_id": str(entry.get("session_id") or "unnamed"), "reason": reason,
+            **{key: str(entry.get(key) or "") for key in ("origin_session_id", "owner_session_id")}}
+
+
 class ProcessCheckpointMixin:
+    # Homes whose checkpoint this process has read, and the jobs in them recovery lost (``_gap``), by id.
+    recovered_homes: set[str]
+    recovery_gaps: dict[str, dict[str, Any]]
+
+    def _init_recovery_evidence(self) -> None:
+        self.recovered_homes, self.recovery_gaps = set(), {}
+
+    def _finish_recovery(self, checkpoint_path, gaps: list[dict[str, Any]]) -> None:
+        """Remember what recovery lost: the next checkpoint write drops those entries, and with them the only
+        evidence that work may still run. The file outlives restarts; removing it (then restarting) is the
+        operator's statement that none of it runs any more."""
+        from utils import atomic_json_write  # health: allow PLC0415 -- lazy like _write_checkpoint's (its patch point)
+        path = checkpoint_path.with_name("processes.unrecovered.json")
+        try:
+            known = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else []
+            known = [gap for gap in known if isinstance(gap, dict) and isinstance(gap.get("session_id"), str)]
+        except (OSError, ValueError):
+            known = [_gap({"session_id": "unrecovered-file"}, "unreadable")]
+        merged = {gap["session_id"]: gap for gap in (*known, *gaps)}
+        self.recovery_gaps.update(merged)
+        if gaps:
+            try:
+                atomic_json_write(path, list(merged.values()))
+            except OSError:
+                logger.warning("Could not record unrecovered background processes", exc_info=True)
+        self.recovered_homes.add(hermes_home_key(checkpoint_path.parent))
+
     def _detached_host_fate(self, pid: Optional[int], expected_start: Optional[int]) -> str:
         """Subclass supplies the live PID decision. See ProcessRegistry."""
         raise NotImplementedError
@@ -96,17 +130,21 @@ class ProcessCheckpointMixin:
         # survive its own crash for the next one: they stay out of the owner-death supervisor.
         self._jobs_outlive_host = True
         checkpoint_path = _checkpoint_path()
+        gaps: list[dict[str, Any]] = []
         if not checkpoint_path.exists():
+            self._finish_recovery(checkpoint_path, gaps)
             return 0
         try:
             entries = json.loads(checkpoint_path.read_text(encoding="utf-8-sig"))
         except Exception:
+            self._finish_recovery(checkpoint_path, [_gap({"session_id": "checkpoint"}, "unreadable")])
             return 0
         recovered = 0
         unresolved_scope_entries: list[dict[str, Any]] = []
         for entry in entries:
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
             if not pid:
+                gaps.append(_gap(entry, "no pid"))
                 continue
             # The registry is process-global, so every profile's checkpoint carries every live
             # process; a multiplexer recovering several homes must adopt each session once.
@@ -118,6 +156,7 @@ class ProcessCheckpointMixin:
                 logger.info(
                     "Skipping recovery for non-host process: %s (pid=%s, scope=%s)",
                     entry.get("command", "unknown")[:60], pid, pid_scope)
+                gaps.append(_gap(entry, "sandbox"))
                 continue
             # Alive and still ours: re-attach. A start-time probe that cannot
             # be read is not proof the PID was reused — dropping it would leave
@@ -145,6 +184,7 @@ class ProcessCheckpointMixin:
                         "retaining checkpoint entry for the next startup",
                         systemd_unit, pid)
                     unresolved_scope_entries.append(entry)
+                    gaps.append(_gap(entry, "scope"))
                 continue
             fields = {f: entry.get(f, _CHECKPOINT_DEFAULTS[f]) for f in _CHECKPOINT_FIELDS}
             fields.update(
@@ -172,5 +212,6 @@ class ProcessCheckpointMixin:
                     "notify_on_complete": session.notify_on_complete,
                     "parent_session_id": session.parent_session_id,
                 })
+        self._finish_recovery(checkpoint_path, gaps)
         self._write_checkpoint(extra_entries=unresolved_scope_entries)
         return recovered

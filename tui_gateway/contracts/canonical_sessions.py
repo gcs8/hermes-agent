@@ -338,6 +338,48 @@ class CanonicalSubmitParams(CanonicalSessionParams):
     observe_computer: bool = False
 
 
+class CanonicalSubmitIfIdleParams(CanonicalSessionParams):
+    """One prompt from an automated sender. ``submission_id`` is the retry key; a retry must repeat every field."""
+
+    text: str
+    submission_id: str
+    #: The project stored for this session (``project_membership``); a folder-inferred project never matches.
+    expected_project_id: str
+    #: The highest ``sequence`` among this session's ended admissions, any outcome; 0 when none.
+    after_seq: int = Field(ge=0)
+    queued: Literal[False] = False
+
+
+class CanonicalWorkHandoff(Result):
+    at: float
+    from_session_id: str
+    to_session_id: str
+
+
+class CanonicalLiveWork(Result):
+    """One live background job. ``origin_session_id`` started it, ``owner_session_id`` owns it now, in conversation
+    ``conversation_id``; null when unproved, or when it is another conversation's and the caller is not the
+    gateway's operator."""
+
+    id: str
+    kind: str
+    state: str
+    relation: Literal['target', 'project', 'unrelated', 'unknown']
+    origin_session_id: str | None
+    owner_session_id: str | None
+    conversation_id: str | None
+    project_id: str | None
+    handoffs: list[CanonicalWorkHandoff]
+
+
+class CanonicalIdleState(Result):
+    project_id: str | None
+    latest_completed_seq: int
+    idle: bool
+    hold_reason: Literal['target_busy', 'project_busy', 'ownership_unknown'] | None
+    work: list[CanonicalLiveWork]
+
+
 class CanonicalVoiceStopped(Result):
     """A bare stop phrase typed while the session's voice chat is on: the chat ended, nothing was
     admitted (TUI-26)."""
@@ -465,6 +507,13 @@ for _name, _params, _result in (
 ):
     canonical_method(_name, params=_params, result=_result)
 
+canonical_method('prompt.submit_if_idle', params=CanonicalSubmitIfIdleParams, result=AdmissionStatus,
+                 doc="Admit a prompt only while the session is idle and every live background job provably belongs "
+                     "to another project's conversation, decided inside the admission write. Refusals, with nothing "
+                     "admitted: project_mismatch, sequence_mismatch, target_busy, project_busy, ownership_unknown, "
+                     "unsupported_session. A caller must never fall back to prompt.submit.")
+canonical_method('prompt.idle_state', params=CanonicalSessionParams, result=CanonicalIdleState,
+                 doc="What prompt.submit_if_idle would read now. Advice only: it can be stale on arrival.")
 canonical_method('prompt.steer_queued', params=CanonicalSteerQueuedParams, result=AdmissionStatus,
                  doc="Hand a still-queued admission's text to the running turn's agent as a steer. "
                      "The admission reads 'started' with that turn (pending snapshots mark it "

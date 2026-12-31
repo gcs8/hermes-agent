@@ -273,6 +273,26 @@ def bound_session_env(name: str) -> str:
     return "" if value is _UNSET else value
 
 
+# The conversation a side agent (``/bg``) works for: its own session id is private and has no turns.
+_WORK_SESSION: ContextVar[str] = ContextVar("HERMES_WORK_SESSION", default="")
+
+
+@contextmanager
+def scoped_work_session(session_id: str) -> Iterator[None]:
+    """Attribute the jobs started in this context to conversation *session_id*, whatever session id it binds."""
+    token = _WORK_SESSION.set(session_id)
+    try:
+        yield
+    finally:
+        _WORK_SESSION.reset(token)
+
+
+def bound_work_session() -> str:
+    """The session a job started in THIS context belongs to; ``""`` when none is bound here (no
+    ``os.environ`` fallback: that mirror can name another session)."""
+    return _WORK_SESSION.get() or bound_session_env("HERMES_SESSION_ID")
+
+
 def get_session_env(name: str, default: str = "") -> str:
     """Read a session var by legacy ``HERMES_SESSION_*`` name; drop-in for os.getenv.  The
     ContextVar wins if ever set here (even to ``""``); else ``os.environ``; else *default*."""

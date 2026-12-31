@@ -138,6 +138,7 @@ _END_REASON = re.compile(r'[a-z][a-z_]{0,31}')
 # Verbs whose param sets are closed and never carried a ``profile`` key.
 _PROFILE_IMPLICIT = frozenset({'session.create', 'session.list', 'session.info', 'session.resume', 'session.detach',
                                'prompt.submit', 'prompt.receipt', 'prompt.cancel', 'prompt.resolve_unknown',
+                               'prompt.submit_if_idle', 'prompt.idle_state',
                                'prompt.recheck_detached_hold',
                                'prompt.steer_queued', 'prompt.replace_queued', 'prompt.resume_queue',
                                'session.interrupt', 'session.events.since', 'session.mutate', 'session.stats',
@@ -282,7 +283,7 @@ _HANDLER_MODULES = (
     'busy_controls', 'queued_controls', 'config', 'tui_config', 'ancillary', 'shell', 'tui_ops', 'file_versions', 'tui_side',
     'hello', 'llm_oneshot', 'teammate_waits', 'images', 'complete_path', 'prune', 'prompt_history', 'usage',
     'active_list', 'viewer_automation', 'reactions', 'clarify_lock', 'connections', 'handoff', 'control_actions',
-    'onboarding', 'stored_reads', 'inbox', 'worktrees', 'setup', 'detached_workers',
+    'onboarding', 'stored_reads', 'inbox', 'worktrees', 'setup', 'detached_workers', 'idle_admission',
 )
 
 
@@ -449,6 +450,8 @@ class AuthorityConnection:
         handlers.update(busy_handlers(self))
         from gateway.session_queued_controls import handlers as queued_handlers
         handlers.update(queued_handlers(self))
+        from gateway.session_idle_admission import handlers as idle_admission_handlers
+        handlers.update(idle_admission_handlers(self))
         from gateway.session_config import handlers as config_handlers
         handlers.update(config_handlers(self))
         from gateway.session_tui_config import handlers as tui_config_handlers

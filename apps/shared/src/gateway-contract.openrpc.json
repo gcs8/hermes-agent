@@ -10501,6 +10501,62 @@
         "title": "CanonicalGroupsPeerRevokeParams",
         "type": "object"
       },
+      "CanonicalIdleState": {
+        "additionalProperties": false,
+        "properties": {
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "latest_completed_seq": {
+            "title": "Latest Completed Seq",
+            "type": "integer"
+          },
+          "idle": {
+            "title": "Idle",
+            "type": "boolean"
+          },
+          "hold_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "target_busy",
+                  "project_busy",
+                  "ownership_unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hold Reason"
+          },
+          "work": {
+            "items": {
+              "$ref": "#/components/schemas/CanonicalLiveWork"
+            },
+            "title": "Work",
+            "type": "array"
+          }
+        },
+        "required": [
+          "project_id",
+          "latest_completed_seq",
+          "idle",
+          "hold_reason",
+          "work"
+        ],
+        "title": "CanonicalIdleState",
+        "type": "object"
+      },
       "CanonicalInterruptParams": {
         "additionalProperties": false,
         "properties": {
@@ -10729,6 +10785,98 @@
           "scope"
         ],
         "title": "CanonicalListResult",
+        "type": "object"
+      },
+      "CanonicalLiveWork": {
+        "additionalProperties": false,
+        "description": "One live background job. ``origin_session_id`` started it, ``owner_session_id`` owns it now, in conversation\n``conversation_id``; null when unproved, or when it is another conversation's and the caller is not the\ngateway's operator.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "relation": {
+            "enum": [
+              "target",
+              "project",
+              "unrelated",
+              "unknown"
+            ],
+            "title": "Relation",
+            "type": "string"
+          },
+          "origin_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin Session Id"
+          },
+          "owner_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Session Id"
+          },
+          "conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Id"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "handoffs": {
+            "items": {
+              "$ref": "#/components/schemas/CanonicalWorkHandoff"
+            },
+            "title": "Handoffs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "relation",
+          "origin_session_id",
+          "owner_session_id",
+          "conversation_id",
+          "project_id",
+          "handoffs"
+        ],
+        "title": "CanonicalLiveWork",
         "type": "object"
       },
       "CanonicalModelOverride": {
@@ -13388,6 +13536,60 @@
         "title": "CanonicalSteerQueuedParams",
         "type": "object"
       },
+      "CanonicalSubmitIfIdleParams": {
+        "additionalProperties": false,
+        "description": "One prompt from an automated sender. ``submission_id`` is the retry key; a retry must repeat every field.",
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "submission_id": {
+            "title": "Submission Id",
+            "type": "string"
+          },
+          "expected_project_id": {
+            "title": "Expected Project Id",
+            "type": "string"
+          },
+          "after_seq": {
+            "minimum": 0,
+            "title": "After Seq",
+            "type": "integer"
+          },
+          "queued": {
+            "const": false,
+            "default": false,
+            "title": "Queued",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_id",
+          "text",
+          "submission_id",
+          "expected_project_id",
+          "after_seq"
+        ],
+        "title": "CanonicalSubmitIfIdleParams",
+        "type": "object"
+      },
       "CanonicalSubmitParams": {
         "additionalProperties": false,
         "properties": {
@@ -13708,6 +13910,30 @@
           "voice_stopped"
         ],
         "title": "CanonicalVoiceStopped",
+        "type": "object"
+      },
+      "CanonicalWorkHandoff": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "title": "At",
+            "type": "number"
+          },
+          "from_session_id": {
+            "title": "From Session Id",
+            "type": "string"
+          },
+          "to_session_id": {
+            "title": "To Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "from_session_id",
+          "to_session_id"
+        ],
+        "title": "CanonicalWorkHandoff",
         "type": "object"
       },
       "CapabilityEntry": {
@@ -58306,6 +58532,24 @@
       }
     },
     {
+      "name": "prompt.idle_state",
+      "summary": "What prompt.submit_if_idle would read now. Advice only: it can be stale on arrival.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CanonicalSessionParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CanonicalIdleState"
+        }
+      }
+    },
+    {
       "name": "prompt.receipt",
       "summary": "Current receipt of one admission the caller submitted (or controls).",
       "params": [
@@ -58428,6 +58672,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/CanonicalSubmitResult"
+        }
+      }
+    },
+    {
+      "name": "prompt.submit_if_idle",
+      "summary": "Admit a prompt only while the session is idle and every live background job provably belongs to another project's conversation, decided inside the admission write. Refusals, with nothing admitted: project_mismatch, sequence_mismatch, target_busy, project_busy, ownership_unknown, unsupported_session. A caller must never fall back to prompt.submit.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CanonicalSubmitIfIdleParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AdmissionStatus"
         }
       }
     },

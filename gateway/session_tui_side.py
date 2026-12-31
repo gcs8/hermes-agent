@@ -174,7 +174,9 @@ def _spawn(authority, ref, task_id, event_type, body, extra=None, holder=None):
         # leave a dead thread counted as owner work.
         try:
             try:
-                text = body()
+                from gateway.session_context import scoped_work_session
+                with scoped_work_session(ref.session_id):  # its jobs are this conversation's
+                    text = body()
             except Exception as exc:
                 logger.warning('Side agent %s failed', task_id, exc_info=True)
                 # A refusal names the check that fired (``workspace_unavailable (cwd: <path>)``).
@@ -193,6 +195,7 @@ def _spawn(authority, ref, task_id, event_type, body, extra=None, holder=None):
                     loop.call_soon_threadsafe(persist_work_count, authority)
 
     thread = threading.Thread(target=run, name=f'side-agent-{task_id}', daemon=True)
+    thread.parent_session_id = ref.session_id  # ty: ignore[unresolved-attribute]  # whose work it is (session_idle_admission)
     ledger[thread] = holder
     try:
         thread.start()
