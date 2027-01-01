@@ -51,17 +51,15 @@ def _subagents():
         yield LiveWork(str(record.get('subagent_id') or ''), 'subagent', str(record.get('status') or ''), session, session)
 
 
-def _side_agents(runner):
-    from gateway.session_authorities import all_authorities
-    for authority in all_authorities(runner):
-        for thread in list(getattr(authority, '_side_agents', None) or ()):
-            session = getattr(thread, 'parent_session_id', '')
-            yield LiveWork(thread.name, 'side_agent', 'running', session, session)
+def _side_agents(authority):
+    for thread in list(getattr(authority, '_side_agents', None) or ()):
+        session = getattr(thread, 'parent_session_id', '')
+        yield LiveWork(thread.name, 'side_agent', 'running', session, session)
 
 
 def _processes(records):
     for job in records:
-        yield LiveWork(job['session_id'], *(('lost_process', 'unknown') if job['lost'] else ('process', 'running')),
+        yield LiveWork(job['session_id'], *(('lost_process', 'unknown' if job['file'] else 'unrecorded') if job['lost'] else ('process', 'running')),
                        job.get('owner_session_id', ''), job.get('origin_session_id', ''), tuple(job.get('handoffs', ())))
 
 
@@ -103,17 +101,22 @@ def _notices(runner, registry):
 def live_work(authority):
     """``(work, gap)``: every live background job, and why that is not known to be all (None: it is). This process's
     memory, the job records and PIDs, never the store; safe from any thread."""
+    from hermes_cli.active_sessions import ActiveSessionRegistryError, chats_run_elsewhere
     from terminal_backends.process_job_records import unrecorded_gap
     from terminal_backends.process_registry import process_registry
     runner, home = authority.runner, authority_persistence(authority).scope.profile_dir
-    work = [*_delegations(), *_subagents(), *_side_agents(runner)]
+    work = [*_delegations(), *_subagents(), *_side_agents(authority)]
     # Processes before notices: an exit leaves the first for the second.
     records, whole = process_registry.live_jobs(home)
     work += _processes(records)
     work += _notices(runner, process_registry)
+    try:
+        work += [LiveWork(sid, 'open_chat', 'open', sid, sid) for sid in chats_run_elsewhere(home)]
+    except ActiveSessionRegistryError:
+        return work, 'the registry of open chats is unreadable'
     if not process_registry.jobs_recovered:
         return work, 'background processes of the previous run are not recovered yet'
-    return work, unrecorded_gap(home, authority.epoch) if whole else 'the background process records are unreadable'
+    return work, unrecorded_gap(home) if whole else 'the background process records are unreadable'
 
 
 def _busy(authority, ref):

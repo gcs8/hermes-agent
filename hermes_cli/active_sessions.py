@@ -177,6 +177,13 @@ def is_authority_lease(entry: dict[str, Any]) -> bool:
             and metadata.get(AUTHORITY_LEASE_KEY) == 1)
 
 
+def chats_run_elsewhere(registry_home: str | Path) -> list[str]:
+    """Chats a standalone ``hermes serve`` in another process runs or may still owe a result (it keeps the lease until then;
+    a terminal viewer's lease has no such mark). Lock-free: for a caller inside a store write."""
+    return [entry["session_id"] for entry in _prune_dead(_read_entries(_state_path(registry_home), strict=True))
+            if (entry.get("metadata") or {}).get(AUTHORITY_LEASE_KEY) == 1 and entry["pid"] != os.getpid()]
+
+
 def lease_holder_facts(entry: dict[str, Any]) -> dict[str, Any]:
     """Who holds a lease, for a refusal the user reads: surface, pid and age, never metadata."""
     surface = "".join(ch for ch in str(entry.get("surface") or "") if ch.isprintable())[:40]

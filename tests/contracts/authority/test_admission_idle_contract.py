@@ -74,14 +74,25 @@ def test_a_job_holds_only_the_conversation_it_belongs_to(backend, scope_a):
         assert _refused(store, epoch, LiveWork("job", "process", "running", owner)) == ("target_busy", "process job")
     # CONTRACT: a job handed away still holds when the target started it.
     assert _refused(store, epoch, LiveWork("job", "process", "running", OTHER, TARGET))[0] == "target_busy"
+    # CONTRACT: a lost job names its remedy: the file to delete, or a restart when it has none.
+    for state, remedy in (("unknown", "delete process-jobs/job.json"), ("unrecorded", "restart the gateway")):
+        detail = _refused(store, epoch, LiveWork("job", "lost_process", state, TARGET))[1]
+        assert detail is not None and f"once it has ended, {remedy}" in detail
     # CONTRACT: no owner, a missing session row and a session no turn was admitted to are unknown, and hold.
     for owner in ("", "deleted-child", "bg-side"):
         evidence = IdleEvidence(work=(LiveWork("job", "process", "running", owner),), inferred={("bg-side", None): None})
         assert _refused(store, epoch, evidence=evidence) == ("ownership_unknown", "process job")
     # CONTRACT: another conversation of the target's project holds as project work.
     assert _refused(store, epoch, LiveWork("job", "process", "running", SAME_PROJECT))[0] == "project_busy"
-    # CONTRACT: another project's conversation and its child do not hold.
-    row, created = _send(store, epoch, LiveWork("a", "process", "running", OTHER), LiveWork("b", "delegation", "running", "c-other"))
+    # CONTRACT: an undelivered result holds its own chat, or any when its owner is unknown.
+    assert _refused(store, epoch, LiveWork("job", "notice", "queued", TARGET)) == ("target_busy", "notice job")
+    assert _refused(store, epoch, LiveWork("job", "notice", "queued"))[0] == "ownership_unknown"
+    # CONTRACT: a chat another server has open holds itself only, its compressed and delegated segments included.
+    assert _refused(store, epoch, LiveWork("c-target", "open_chat", "open", "c-target")) == ("target_busy", "open_chat c-target")
+    # CONTRACT: another project's conversation and its child do not hold, nor does a sibling's undelivered result.
+    row, created = _send(store, epoch, LiveWork("a", "process", "running", OTHER), LiveWork("b", "delegation", "running", "c-other"),
+                         LiveWork("c", "notice", "queued", SAME_PROJECT), LiveWork("s", "open_chat", "open", SAME_PROJECT),
+                         LiveWork("x", "open_chat", "open", "no-such-row"))
     assert created and row.status == "queued"
 
 

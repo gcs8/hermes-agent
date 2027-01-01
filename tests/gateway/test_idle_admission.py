@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,12 +34,13 @@ def test_submit_if_idle_decides_ownership_at_admission(tmp_path):
         'child_running': 'target_busy', 'child_finished': 'target_busy',
         'handoff': ['target', 'child', True, [['child', True]]],
         'child_job_left': 'target_busy', 'row_gone': 'ownership_unknown', 'no_owner': 'ownership_unknown',
-        'side_job': 'target_busy', 'undelivered': 'target_busy', 'delivered': 'admitted',
+        'side_job': 'target_busy', 'undelivered': 'target_busy', 'delivered': 'admitted', 'undelivered_elsewhere': 'admitted',
+        'open_elsewhere': ['target_busy', 'admitted', 'admitted', 'admitted'],
         'watch_queued': 'target_busy', 'watch_routing': [0, 'target_busy'], 'watch_refused': [1, 'target_busy'],
         'watch_gone': 'admitted', 'lost': 'project_busy', 'lost_record_expired': 'project_busy',
         'environment_closed': 'project_busy', 'scope_stopping': 'project_busy',
         'worker_sandbox_job': 'project_busy', 'record_torn': ['ownership_unknown'] * 3,
-        'launching': ['project_busy', 'project_busy', 'admitted'], 'several_profiles': 'unsupported_session',
+        'launching': ['project_busy', 'project_busy', 'admitted'], 'no_pid': ['project_busy', 'admitted'], 'several_profiles': 'unsupported_session',
         'reset_elsewhere': 'admitted', 'reset_into_project': ['project_busy', 'project_busy'], 'proven_ends': 'admitted', 'after_reset': 'project_mismatch',
         'wrong_project': 'project_mismatch', 'not_local': 'unsupported_session',
         'wrong_seq': 'sequence_mismatch', 'bad_params': ['invalid_params'] * 5,
@@ -46,7 +48,7 @@ def test_submit_if_idle_decides_ownership_at_admission(tmp_path):
         'plain_same_id': 'admission_conflict', 'plain_while_busy': 'admitted', 'running_turn': 'target_busy',
         'race_own': 'target_busy', 'race_unrelated': 'admitted', 'race_unknown': 'ownership_unknown', 'two_senders': 1}
     # Refused prompts left no row; the replay added none.
-    assert ran[:-1] == ['first', 's1', 's2', 's4', 's11', 's14', 's15', 's19', 's17', 's12', 'person', 'block', 'race_unrelated'] and ran[-1] in 'ab', ran
+    assert ran[:-1] == ['first', 's1', 's2', 's4', 's11', 's21', 's22-1', 's22-2', 's22-3', 's14', 's15', 's19', 's23', 's17', 's12', 'person', 'block', 'race_unrelated'] and ran[-1] in 'ab', ran
 
 
 def _records(home, registry):
@@ -84,29 +86,26 @@ def test_a_jobs_record_outlives_its_table_and_checkpoint_until_it_is_gone(tmp_pa
     assert set(_records(tmp_path, second)) == {'proc_boxed'}
 
 
-def test_a_confirmation_holds_for_the_runs_that_follow_it_without_a_break(tmp_path, monkeypatch):
-    """A run of a version without records starts no carry, so the number falls behind; a job no file names withdraws it."""
+def _full(*_args, **_kwargs):
+    raise OSError(28, 'No space left on device')
+
+
+def test_a_confirmation_holds_for_one_run_and_until_a_job_has_no_record(tmp_path, monkeypatch):
+    """Only the id this process made up counts; a job no file names removes it before it starts."""
     from terminal_backends import process_job_records as records
     from terminal_backends.process_registry import ProcessRegistry
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    records.carry_confirmation(tmp_path, 3)
-    assert 'write 3 into' in records.unrecorded_gap(tmp_path, 3)
-    confirmed = tmp_path / 'process-jobs' / 'confirmed'
-    confirmed.write_text('3\n')
-    assert records.unrecorded_gap(tmp_path, 3) is None
-    records.carry_confirmation(tmp_path, 4)
-    assert records.unrecorded_gap(tmp_path, 4) is None
-    records.carry_confirmation(tmp_path, 6)
-    assert records.unrecorded_gap(tmp_path, 6)
-    confirmed.write_text('9')  # of the store before an older copy was restored
-    records.carry_confirmation(tmp_path, 9)
-    assert records.unrecorded_gap(tmp_path, 9)
-    confirmed.write_text('9')
+    registry, confirmed = ProcessRegistry(), tmp_path / 'process-jobs' / 'confirmed'
+    registry.live_jobs(tmp_path, settle=True)  # makes the folder
+    assert f'write {records.RUN_ID} into' in records.unrecorded_gap(tmp_path)
+    other = subprocess.run([sys.executable, '-c', 'from terminal_backends.process_job_records import RUN_ID; print(RUN_ID)'],
+                           capture_output=True, text=True, check=True, cwd=Path(__file__).resolve().parents[2]).stdout
+    assert len(other.strip()) == 16
+    for text, holds in ((other, True), ('1', True), ('', True), (f'\ufeff{records.RUN_ID}\r\n', False)):
+        confirmed.write_text(text, encoding='utf-8')
+        assert bool(records.unrecorded_gap(tmp_path)) is holds
 
-    def full(*_args, **_kwargs):
-        raise OSError(28, 'No space left on device')
-    monkeypatch.setattr(records, 'atomic_json_write', full)
-    registry = ProcessRegistry()
+    monkeypatch.setattr(records, 'atomic_json_write', _full)
     seen = []
     monkeypatch.setattr(registry, '_spawn_job', lambda *args, _real=registry._spawn_job, **kwargs: seen.append(confirmed.exists()) or _real(*args, **kwargs))
     job = registry.spawn_local('sleep 60', cwd=str(tmp_path))
@@ -118,15 +117,59 @@ def test_a_confirmation_holds_for_the_runs_that_follow_it_without_a_break(tmp_pa
     assert not _records(tmp_path, registry)
 
 
-def test_an_exit_nobody_read_leaves_a_host_job_that_still_runs(tmp_path, monkeypatch):
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX sandbox shell and folder modes')
+def test_a_job_is_refused_only_while_a_confirmation_stands_that_cannot_be_removed(tmp_path, monkeypatch):
+    from terminal_backends import process_job_records as records
+    from terminal_backends.process_registry import ProcessRegistry
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    registry, folder, ran = ProcessRegistry(), tmp_path / 'process-jobs', tmp_path / 'ran'
+    monkeypatch.setattr(records, 'atomic_json_write', _full)
+    env = SimpleNamespace(execute=lambda script, **_kwargs: ran.touch() or {'returncode': 0, 'output': '1'})
+    held = subprocess.Popen(['sleep', '60'], stdout=subprocess.PIPE, text=True)
+    starts = (lambda: registry.spawn_local(f'touch {ran}', cwd=str(tmp_path)), lambda: registry.spawn_local(f'touch {ran}', cwd=str(tmp_path), use_pty=True),
+              lambda: registry.spawn_via_env(env, 'x'), lambda: registry.adopt_local(held, command='sleep 60', cwd=str(tmp_path)))
+    spawned = []
+    monkeypatch.setattr(registry, '_spawn_job', lambda *args, _real=registry._spawn_job, **kwargs: spawned.append(1) or _real(*args, **kwargs))
+    folder.mkdir()
+    (folder / 'confirmed').write_text(records.RUN_ID)
+    unlink = Path.unlink
+    monkeypatch.setattr(Path, 'unlink', lambda self, *args, **kwargs: _full() if self.name == 'confirmed' else unlink(self, *args, **kwargs))
+    try:
+        for start in starts:
+            with pytest.raises(RuntimeError, match=str(folder)):
+                start()
+        assert not spawned and not ran.exists() and not registry._open_jobs and not registry._running and held.poll() is None
+        os.unlink(folder / 'confirmed')
+        job = registry.spawn_local(f'touch {ran}', cwd=str(tmp_path))
+        assert job._completion_event.wait(30) and ran.exists(), 'nothing is confirmed, so the job starts'
+    finally:
+        held.kill()
+        held.communicate()
+
+
+def test_a_host_job_whose_exit_nobody_read_survives_a_kill_that_did_nothing(tmp_path, monkeypatch):
     from terminal_backends import process_registry as module
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    registry = module.ProcessRegistry()
-    session = module.ProcessSession(id='proc_host', command='c', pid=os.getpid(), owner_session_id='lead')
+    registry, alive = module.ProcessRegistry(), subprocess.Popen([sys.executable, '-c', 'input()'], stdin=subprocess.PIPE)
+    session = module.ProcessSession(id='proc_host', command='c', pid=alive.pid, owner_session_id='lead')
     registry._running[session.id] = session
     registry._record_job(session)
     registry._finish_exited(session, -1, reason='lost', source='log')
+    assert registry.kill_process(session.id)['status'] == 'already_exited'
     assert list(_records(tmp_path, registry)) == ['proc_host']
+    alive.communicate(b'\n')
+    assert not _records(tmp_path, registry)
+
+
+def test_a_lost_job_without_a_file_is_not_to_be_cleared_by_deleting_one(tmp_path, monkeypatch):
+    from gateway.session_idle_admission import _processes
+    from terminal_backends import process_registry as module
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    registry = module.ProcessRegistry()
+    for key in ('proc_file', 'proc_none'):
+        registry._record_job(module.ProcessSession(id=key, command='c', pid=1, pid_scope='sandbox'))
+    (tmp_path / 'process-jobs' / 'proc_none.json').unlink()
+    assert {work.work_id: work.state for work in _processes(registry.live_jobs(tmp_path)[0])} == {'proc_file': 'unknown', 'proc_none': 'unrecorded'}
 
 
 def test_a_job_that_cannot_start_leaves_no_record(tmp_path, monkeypatch):
@@ -154,6 +197,15 @@ def test_a_failed_scope_stop_holds_until_the_scope_stops(tmp_path, monkeypatch):
     assert [job['owner_session_id'] for job in module.ProcessRegistry().live_jobs(tmp_path)[0]] == ['lead']
     registry.kill_process(session.id)
     assert not registry.live_jobs(tmp_path)[0]
+
+    # A kill never raises, whatever became of the records: this job has none and a confirmation that cannot be removed stands.
+    stops = iter([False])
+    bare = module.ProcessSession(id='proc_bare', command='c', pid=2 ** 22 + 7, systemd_unit='no-such-hq21.scope', owner_session_id='lead', exited=True)
+    registry._finished[bare.id] = bare
+    monkeypatch.setattr('terminal_backends.process_job_records.atomic_json_write', _full)
+    (tmp_path / 'process-jobs' / 'confirmed').mkdir()
+    assert registry.kill_process(bare.id)['scope_stop_failed']
+    assert [job['session_id'] for job in registry.live_jobs(tmp_path)[0]] == ['proc_bare']
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX sandbox shell')

@@ -1,17 +1,36 @@
 """Authenticated WS fixture: ``prompt.submit_if_idle`` on a real runner, store and process registry; no inference."""
 import asyncio
+import contextlib
+from functools import partial
 import json
 import os
 from pathlib import Path
 import shlex
 import sqlite3
+import subprocess
 import sys
 import threading
 import traceback
 from types import SimpleNamespace
 
 SECRET = 'idle-secret-marker'
+SERVER = """import sys
+from hermes_cli.active_sessions import try_acquire_active_session
+sid, marked = sys.argv[1:]
+lease, refusal = try_acquire_active_session(session_id=sid, surface='tui', config={}, metadata={'live_session_id': 'x', **({'authority': 1} if marked else {})})
+print(refusal is None, flush=True)
+input()
+lease.release()"""
 SLEEP = shlex.quote(sys.executable) + ' -c ' + shlex.quote(f'import time; time.sleep(120)  # {SECRET}')
+
+
+async def while_open_elsewhere(sid, marked, send):
+    server = await asyncio.create_subprocess_exec(sys.executable, '-c', SERVER, sid, marked, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    assert await server.stdout.readline() == b'True\n'
+    try:
+        return await send()
+    finally:
+        await server.communicate(b'\n')
 
 
 async def probe():
@@ -28,6 +47,7 @@ async def probe():
     from hermes_cli.dashboard_auth.ws_tickets import mint_ticket
     from persistence.conversation.sessions import NewSession, SessionLineageKind
     from terminal_backends import process_registry as module
+    from terminal_backends.process_job_records import RUN_ID
     from terminal_backends.process_registry import ProcessSession, process_registry
     from tests.gateway.fixtures.local_recovery_probe import rpc
     from tools.process_registry_handoff import handoff_process
@@ -106,7 +126,7 @@ async def probe():
             process_registry.recover_from_checkpoint()
             # Nor of jobs an older version left without a record, until the operator says there are none.
             out['unconfirmed'] = await send('s1')
-            (home / 'process-jobs' / 'confirmed').write_text(str(authority.epoch))
+            (home / 'process-jobs' / 'confirmed').write_text(RUN_ID)
             out['idle'] = await send('s1')
 
             unrelated = job(other)
@@ -163,6 +183,14 @@ async def probe():
             runner._live_process_watchers.clear()
             process_registry.completion_queue.queue.clear()
             out['delivered'] = await send('s11')
+            waking.owner_session_id = waking.origin_session_id = sibling  # a result owed to another chat is that chat's affair
+            runner._live_process_watchers = {waking.id}
+            out['undelivered_elsewhere'] = await send('s21')
+            runner._live_process_watchers.clear()
+
+            # A standalone server runs chats in its own process and keeps a chat's lease until its results are delivered.
+            out['open_elsewhere'] = [await while_open_elsewhere(sid, marked, partial(send, f's22-{index}')) for index, (sid, marked) in enumerate(
+                ((target, '1'), (sibling, '1'), ('served-only', '1'), (target, '')))]
 
             # A watch match outlives its process, and holds while the gateway's watcher is still routing it.
             watched = job(target)
@@ -208,10 +236,12 @@ async def probe():
             reconcile(closed.id)
 
             # Its reader finishes a scoped job on the first signal, before the scope has stopped.
-            scoped, loop = tracked('proc_scoped', systemd_unit='u.scope', pid=os.getpid()), asyncio.get_running_loop()
+            first = await asyncio.to_thread(subprocess.Popen, [sys.executable, '-c', 'input()'], stdin=subprocess.PIPE)
+            scoped, loop = tracked('proc_scoped', systemd_unit='u.scope', pid=first.pid), asyncio.get_running_loop()
             originals = process_registry._signal_kill, module._stop_systemd_unit
 
             def signalled(session, consume_output):
+                first.communicate(b'\n')
                 process_registry._finish_exited(session, 0)
                 out['scope_stopping'] = asyncio.run_coroutine_threadsafe(send('s15'), loop).result(30)
             process_registry._signal_kill, module._stop_systemd_unit = signalled, lambda unit: True
@@ -257,6 +287,15 @@ async def probe():
             out['launching'].append(await send('s19'))
             ended = True
             out['launching'].append(await send('s19'))
+
+            # A launch that answers without a PID, 126 included, may have started the job all the same.
+            ended = False
+            silent = SimpleNamespace(execute=lambda script, **kw: {'returncode': 126, 'output': ''} if 'nohup' in script else execute(script))
+            with scoped_work_session(sibling), contextlib.suppress(RuntimeError):
+                process_registry.spawn_via_env(silent, 'x', task_id=sibling, owner_task_id=sibling)
+            out['no_pid'] = [await send('s23')]
+            ended = True
+            out['no_pid'].append(await send('s23'))
 
             # A gateway that serves several profiles refuses, rather than prove a job of one unrelated to another.
             runner.session_authorities = SessionAuthorities(home, multiplexed=True)

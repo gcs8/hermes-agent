@@ -208,10 +208,13 @@ def hold_refusal(state: IdleState) -> AuthorityRefusal | None:
         return AuthorityRefusal("target_busy", field="admission", detail="the session has an unfinished turn")
     if state.evidence.busy:
         return AuthorityRefusal("target_busy", field="session", detail=state.evidence.busy)
-    held = {view.relation: view.work for view in reversed(state.work)}  # the first job of each relation
+    # The first job of each relation. An undelivered result, or a chat another server has open, counts for its own chat only.
+    held = {view.relation: view.work for view in reversed(state.work) if view.relation == "target" or (
+        view.work.kind != "open_chat" and (view.relation, view.work.kind) != ("project", "notice"))}
     for relation, reason in (("target", "target_busy"), ("unknown", "ownership_unknown"), ("project", "project_busy")):
         if (job := held.get(relation)) is not None:
-            clear = f" may still run: once it has ended, delete process-jobs/{job.work_id}.json in the agent's home" if job.kind == "lost_process" else ""
+            remedy = "restart the gateway" if job.state == "unrecorded" else f"delete process-jobs/{job.work_id}.json in the agent's home"
+            clear = f" may still run: once it has ended, {remedy}" if job.kind == "lost_process" else ""
             return AuthorityRefusal(reason, field="work", detail=f"{job.kind} {job.work_id}{clear}")
     if state.evidence.gap:
         return AuthorityRefusal("ownership_unknown", field="registry", detail=state.evidence.gap)

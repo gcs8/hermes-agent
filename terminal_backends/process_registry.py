@@ -893,7 +893,6 @@ class ProcessRegistry(ProcessJobRecordsMixin, ProcessTerminationMixin, ProcessCh
         # No PID from the wrapper (no bash in the image, sandbox gone, broken redirect): the
         # command never started, so raise like a failed Popen instead of returning a session.
         if session.pid is None:
-            self._job_launch_refused(session, result)
             raise RuntimeError(f"launch wrapper exited {result.get('returncode')} without a PID: {output or '(no output)'}")
         self._track_started(
             session, self._env_poller_loop, f"proc-poller-{session.id}", (env, log_path, pid_path, exit_path))
