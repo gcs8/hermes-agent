@@ -69,18 +69,19 @@ class AdmissionReadsMixin:
         return found
 
     def _conversation(self, authority: Mapping[str, Any], session_id: str) -> ConversationLink | None:
-        return conversation_link(session_id, self._session_link, lambda sid: bool(rows.session_rows(authority, sid)))
+        return conversation_link(session_id, self._session_link, lambda sid: any(
+            rows.session_rows(authority, row) for row in (sid, rows.local_lineage_owner(authority, self._tables(), sid))))
 
     def _idle_state(self, authority: Mapping[str, Any], session_id: str, evidence: IdleEvidence) -> IdleState:
         rows.require_session(self._tables(), session_id)
         tip = rows.physical_target(self._backend, authority, self._tables(), session_id)
         members = frozenset(rows.runtime_lineage(self._backend, authority, self._tables(), session_id))
-        workers = [LiveWork(w["execution_id"], "worker", w["status"], w["session_id"], w["session_id"])
+        workers = [LiveWork(w["execution_id"], "worker", w["status"],
+                            *(rows.physical_target(self._backend, authority, self._tables(), w["session_id"]),) * 2)
                    for w in authority["workers"].values() if w["status"] in ("registered", "running", "unknown")]
         return decide_idle(
             project_id=target_project(session_id, tip, self._session_link), members=members, evidence=evidence,
             work=(*workers, *evidence.work, *self._owed_work({item.work_id for item in evidence.work})),
-            ended_workers=sum(w["status"] == "terminal" for w in authority["workers"].values()),
             latest_seq=max((r["seq"] for r in rows.session_rows(authority, session_id) if r["status"] == "terminal"), default=0),
             pending=any(r["target_session_id"] in members and r["status"] in _PENDING for r in authority["admissions"].values()),
             link_of=lambda sid: self._conversation(authority, sid))

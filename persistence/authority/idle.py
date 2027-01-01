@@ -49,14 +49,13 @@ class LiveWork:
 
 @dataclass(frozen=True, slots=True)
 class IdleEvidence:
-    """The owner's memory at the check. ``busy`` names target work the store cannot see (a settling turn, a compaction, a side agent); ``gap`` names a registry whose content is not known to be complete. ``elsewhere`` maps session ids proven to belong to another served profile's conversation to that conversation's stored project. ``inferred`` maps ``(conversation, folder)`` to the project that folder is in (``None``: no project), for conversations with no stored one: a conversation that moved since is unproved. ``ended_workers`` is :attr:`IdleState.ended_workers` as it was before other interpreters' jobs were read."""
+    """The owner's memory at the check. ``busy`` names target work the store cannot see (a settling turn, a compaction, a side agent); ``gap`` names a registry whose content is not known to be complete. ``elsewhere`` maps session ids proven to belong to another served profile's conversation to that conversation's stored project. ``inferred`` maps ``(conversation, folder)`` to the project that folder is in (``None``: no project), for conversations with no stored one: a conversation that moved since is unproved."""
 
     work: tuple[LiveWork, ...] = ()
     busy: str | None = None
     gap: str | None = None
     elsewhere: Mapping[str, str | None] = field(default_factory=dict)
     inferred: Mapping[tuple[str, str | None], str | None] = field(default_factory=dict)
-    ended_workers: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,21 +105,20 @@ class WorkView:
 
 @dataclass(frozen=True, slots=True)
 class IdleState:
-    """What the idle condition reads: ``pending`` when the target has an unfinished admission, ``latest_seq`` its highest ended admission ``seq`` (0: none), ``ended_workers`` how many worker executions have ended."""
+    """What the idle condition reads: ``pending`` when the target has an unfinished admission, ``latest_seq`` its highest ended admission ``seq`` (0: none)."""
 
     project_id: str | None
     latest_seq: int
     pending: bool
     work: tuple[WorkView, ...]
     evidence: IdleEvidence
-    ended_workers: int = 0
 
 
 def conversation_link(session_id: str, row_of: Callable[[str], SessionLink | None],
                       admitted: Callable[[str], bool]) -> ConversationLink | None:
     """The conversation ``session_id`` belongs to, or ``None`` when any step cannot be proved.
 
-    A delegated child belongs to its delegator and a compression continuation to the session it continues; a branch or a reset is its own conversation. A conversation is proven by an admission: every turn has one, a side agent's private session never does, so its jobs are not mistaken for another chat's."""
+    A delegated child belongs to its delegator and a compression continuation to the session it continues; a branch or a reset is its own conversation. A conversation is proven by an admission (``admitted``: to it, or for a local reset to the id it answers to, where its turns are admitted): every turn has one, a side agent's private session never does, so its jobs are not mistaken for another chat's."""
     seen: set[str] = set()
     current: str | None = session_id
     while current and current not in seen and len(seen) < _MAX_HOPS:
@@ -194,7 +192,7 @@ def _view(work: LiveWork, link_of: Callable[[str], ConversationLink | None], mem
 
 def decide_idle(*, project_id: str | None, latest_seq: int, pending: bool, work: Iterable[LiveWork],
                 members: frozenset[str], link_of: Callable[[str], ConversationLink | None],
-                evidence: IdleEvidence, ended_workers: int = 0) -> IdleState:
+                evidence: IdleEvidence) -> IdleState:
     """The target's state with every live job resolved. ``members``: every session id of the target conversation, its first row included."""
     cache: dict[str, ConversationLink | None] = {}
 
@@ -203,7 +201,7 @@ def decide_idle(*, project_id: str | None, latest_seq: int, pending: bool, work:
             cache[session_id] = link_of(session_id)
         return cache[session_id]
 
-    return IdleState(project_id=project_id, latest_seq=latest_seq, pending=pending, evidence=evidence, ended_workers=ended_workers,
+    return IdleState(project_id=project_id, latest_seq=latest_seq, pending=pending, evidence=evidence,
                      work=tuple(_view(item, cached, members, project_id, evidence) for item in work))
 
 
@@ -219,8 +217,6 @@ def hold_refusal(state: IdleState) -> AuthorityRefusal | None:
             return AuthorityRefusal(reason, field="work", detail=f"{job.kind} {job.work_id}")
     if state.evidence.gap:
         return AuthorityRefusal("ownership_unknown", field="registry", detail=state.evidence.gap)
-    if state.evidence.ended_workers not in (None, state.ended_workers):
-        return AuthorityRefusal("ownership_unknown", field="registry", detail="a worker ended during the check")
     return None
 
 

@@ -119,10 +119,11 @@ the original receipt. A gateway without the method answers `-32601`; never fall 
 `latest_completed_seq` and each live job's id, kind, state, starting session, current owner,
 conversation, project and handoffs, never what it runs. It is advice and can be stale on arrival.
 
-Background processes the gateway could neither re-adopt nor prove ended (jobs in a sandbox at a restart,
-a malformed `processes.json`, a job lost by its backend or left in a closed environment, a stop that
-proved nothing) stay listed in `processes.unrecovered.json` in the agent's
-home and keep holding. Delete that file and restart once you know they no longer run.
+Every background process has a small record, `process-jobs/<id>.json` in the agent's home, that names the
+sessions that started and own it, never its command. It is removed when the process is proven gone: its exit
+was read, a stop was confirmed, or its PID and systemd scope no longer exist. Until then it holds, also after a
+restart, a container boot that clears `processes.json`, or a crash that leaves a job running in a sandbox
+(`lost_process`). Nothing can check such a job from here: delete its record once you know it no longer runs.
 
 ## Deliberate behavior change: shared operator access
 

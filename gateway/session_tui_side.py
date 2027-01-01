@@ -168,6 +168,12 @@ def _spawn(authority, ref, task_id, event_type, body, extra=None, holder=None):
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = None
+    from gateway.session_viewer_close import _physical_target
+    try:
+        conversation = _physical_target(authority, ref.session_id)  # the one behind the id now: a reset separates it from the first
+    except Exception:  # health: allow BLE001 -- an unread owner is unknown to session_idle_admission; the side agent runs all the same
+        logger.warning('Could not read whose side agent %s is', task_id, exc_info=True)
+        conversation = ''
 
     def run():
         # The whole target: a BaseException the agent re-raises (cancellation, exit) must not
@@ -175,7 +181,7 @@ def _spawn(authority, ref, task_id, event_type, body, extra=None, holder=None):
         try:
             try:
                 from gateway.session_context import scoped_work_session
-                with scoped_work_session(ref.session_id):  # its jobs are this conversation's
+                with scoped_work_session(conversation):  # its jobs are this conversation's
                     text = body()
             except Exception as exc:
                 logger.warning('Side agent %s failed', task_id, exc_info=True)
@@ -195,7 +201,7 @@ def _spawn(authority, ref, task_id, event_type, body, extra=None, holder=None):
                     loop.call_soon_threadsafe(persist_work_count, authority)
 
     thread = threading.Thread(target=run, name=f'side-agent-{task_id}', daemon=True)
-    thread.parent_session_id = ref.session_id  # ty: ignore[unresolved-attribute]  # whose work it is (session_idle_admission)
+    thread.parent_session_id = conversation  # ty: ignore[unresolved-attribute]  # whose work it is (session_idle_admission)
     ledger[thread] = holder
     try:
         thread.start()

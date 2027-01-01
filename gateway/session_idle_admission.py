@@ -7,13 +7,13 @@ rules in ``persistence/authority/idle.py``), over the rows of that transaction a
 
 Lock order: the write lock is held while the registries are read, and registry code writes the store under its own
 locks (``ProcessRegistry._move_to_finished``). So nothing here takes a registry lock: each table is copied in one
-step, and tables are read in the direction work moves (running, then queued notices, then lost jobs). What leaves
+step, and tables are read in the direction work moves (running, then queued notices). What leaves
 memory leaves by committing an admission, which waits for this write. ``prompt.submit`` is unchanged and never calls any of this.
 """
 import asyncio
 import logging
 import sys
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from functools import partial
 
 from gateway.session_contract import SUBSCRIPTION_REQUIRED
@@ -59,22 +59,22 @@ def _side_agents(runner):
             yield LiveWork(thread.name, 'side_agent', 'running', session, session)
 
 
-def _process(session, *, kind='process'):
-    return LiveWork(session.id, kind, 'exited' if session.exited else 'running', session.owner_session_id,
-                    session.origin_session_id, tuple(session.handoffs))
-
-
-def _lost(registry, seen):
-    """Jobs never proven ended, delivered notice or not: lost by their backend, left in a scope that did not stop,
-    or recorded as unresolved, which outlives the job's record and a restart."""
-    for session in list(registry._finished.values()):
-        if session._scope_stop_pending or session.completion_reason == 'lost':
-            seen = seen | {session.id}
-            yield replace(_process(session, kind='lost_process'), state='unknown')
-    for gap in list(registry.recovery_gaps.values()):
-        if gap['session_id'] not in seen:
-            yield LiveWork(gap['session_id'], 'lost_process', 'unknown', str(gap.get('owner_session_id') or ''),
-                           str(gap.get('origin_session_id') or ''))
+def _processes(runner, registry, *, settle=False):
+    """``(work, whole)``: every background process not proven gone, by its record (``ProcessJobRecordsMixin``): those of
+    this process, of other interpreters on the served homes and of earlier runs."""
+    from gateway.session_authorities import all_authorities
+    homes = dict.fromkeys(str(authority_persistence(authority).scope.profile_dir) for authority in all_authorities(runner))
+    records, whole = registry.live_jobs(homes, settle=settle)
+    running = {session.id: session for session in list(registry._running.values())}  # after: an exit drops its record last
+    recorded = {job['session_id'] for job in records}
+    work = [LiveWork(job['session_id'], *(('lost_process', 'unknown') if job['lost'] and job['session_id'] not in running
+                                          else ('process', 'running')),
+                     str(job.get('owner_session_id') or ''), str(job.get('origin_session_id') or ''),
+                     tuple(step for step in job.get('handoffs') or () if isinstance(step, dict))) for job in records]
+    work += [LiveWork(sid, 'process', 'running', session.owner_session_id, session.origin_session_id, tuple(session.handoffs))
+             for sid, session in running.items() if sid not in recorded
+             and (session.output_log or not session.detached)]  # an adopted job with no log to read is its PID: gone
+    return work, whole
 
 
 def _notices(runner, registry):
@@ -109,23 +109,23 @@ def _notices(runner, registry):
         if session is None:
             yield LiveWork(process_id, 'notice', 'unread')
         elif session.exited and session.notify_on_complete and process_id not in registry._completion_consumed:
-            yield _process(session, kind='notice')
+            yield LiveWork(process_id, 'notice', 'exited', session.owner_session_id, session.origin_session_id, tuple(session.handoffs))
 
 
 def live_work(authority):
-    """``(work, gap)``: every live background job this process tracks, and the registry that is not known to be
-    complete (None: all are). Memory only; safe from any thread."""
+    """``(work, gap)``: every live background job, and why that is not known to be all (None: it is). This process's
+    memory, the job records and PIDs, never the store; safe from any thread."""
     from hermes_constants import hermes_home_key
     from terminal_backends.process_registry import process_registry
     runner = authority.runner
     work = [*_delegations(), *_subagents(), *_side_agents(runner)]
-    # Running before notices: an exit leaves the first table for the second.
-    work += [_process(session) for session in list(process_registry._running.values())]
+    # Processes before notices: an exit leaves the first for the second.
+    processes, whole = _processes(runner, process_registry)
+    work += processes
     work += _notices(runner, process_registry)
-    work += _lost(process_registry, {item.work_id for item in work if item.kind == 'process'})
-    home = hermes_home_key(authority_persistence(authority).scope.profile_dir)
-    unread = home not in process_registry.recovered_homes
-    return work, 'background processes of the previous run are not recovered yet' if unread else None
+    if hermes_home_key(authority_persistence(authority).scope.profile_dir) not in process_registry.recovered_homes:
+        return work, 'background processes of the previous run are not recovered yet'
+    return work, None if whole else 'the background process records are unreadable'
 
 
 def _busy(authority, ref):
@@ -182,18 +182,15 @@ def _profile(authority):
     return registry.profile_name(authority) if registry is not None else None
 
 
-def _read(authority, ref, unsupported, elsewhere=None, inferred=None, *, untracked=(), torn=False, ended=None):
+def _read(authority, ref, unsupported, elsewhere=None, inferred=None):
     if unsupported:
         raise AuthorityRefusal('unsupported_session', detail=unsupported)
     work, gap = live_work(authority)
-    if torn:
-        gap = 'the background process checkpoint is unreadable'
-    return IdleEvidence(work=(*work, *untracked), busy=_busy(authority, ref), gap=gap, elsewhere=elsewhere or {},
-                        inferred=inferred or {}, ended_workers=ended)
+    return IdleEvidence(work=tuple(work), busy=_busy(authority, ref), gap=gap, elsewhere=elsewhere or {}, inferred=inferred or {})
 
 
 def _prove(authority, ref, unsupported):
-    """The slow half, before the write: re-check adopted processes, and look up what the write may not (folders of
+    """The slow half, before the write: drop the records of jobs that are gone, and look up what the write may not (folders of
     conversations with no stored project, the other served profiles' stores). A job that appears later and needs
     one of these answers stays unknown, so it holds. Returns the evidence reader the write calls."""
     from gateway.session_authorities import all_authorities
@@ -201,16 +198,9 @@ def _prove(authority, ref, unsupported):
     read = partial(_read, authority, ref, unsupported)
     if unsupported:
         return read
-    process_registry._any_running(lambda session: False)  # an adopted process that ended unseen is not live work
+    _processes(authority.runner, process_registry, settle=True)
     elsewhere, inferred = {}, {}
     store = authority_persistence(authority)
-    # Counted before the read: a worker that ends later may leave a job this read missed, and the write refuses.
-    ended = store.admissions.idle_state(session_id=ref.session_id, evidence=IdleEvidence()).ended_workers
-    found, whole = process_registry.untracked_jobs(store.scope.profile_dir)
-    read = partial(read, torn=not whole, ended=ended, untracked=[
-        LiveWork(job['session_id'], *(('lost_process', 'unknown') if 'reason' in job else ('process', 'running')),
-                 str(job.get('owner_session_id') or ''),
-                 str(job.get('origin_session_id') or ''), tuple(job.get('handoffs') or ())) for job in found])
     state = store.admissions.idle_state(session_id=ref.session_id, evidence=read())
     unknown = {view.work.owner_session_id for view in state.work if view.relation == 'unknown'} - {''}
     for link in store.admissions.conversation_links(sorted(unknown)).values():

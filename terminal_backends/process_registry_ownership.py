@@ -59,7 +59,7 @@ class ProcessOwnershipMixin:
         """Move a RUNNING process from one owner to another under the registry lock. Ownership is the ``owner_task_id``
         field: completion notices are stamped from it at exit time and teardown kills by it, so flipping it here is the
         whole transfer. ``to_session_id`` is the new owner's session (empty: unknown) and the change joins ``handoffs``;
-        both reach the checkpoint, so a restart keeps the new owner. Returns the session, or None when it is unknown,
+        both reach its record, so a restart keeps the new owner. Returns the session, or None when it is unknown,
         already exited, or not owned by ``from_owner`` (the caller must not report a transfer that did not happen)."""
         registry: Any = self  # the subclass supplies the table, its lock and the checkpoint
         session = registry.get(session_id)
@@ -74,7 +74,7 @@ class ProcessOwnershipMixin:
             session.task_id = to_task_id
             session.session_key = to_session_key
             session.handoff_note = note
-        registry._write_checkpoint()
+        registry._job_changed_hands(session)
         return session
 
     def _take_handoff_group(self, session: Any, proc: subprocess.Popen) -> None:

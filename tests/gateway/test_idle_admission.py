@@ -5,12 +5,11 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
-import threading
+import time
 
 import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import child_env
-from tools.user_device.routes import UNANSWERED_PREFIX
 
 
 def test_submit_if_idle_decides_ownership_at_admission(tmp_path):
@@ -36,25 +35,27 @@ def test_submit_if_idle_decides_ownership_at_admission(tmp_path):
         'side_job': 'target_busy', 'undelivered': 'target_busy', 'delivered': 'admitted',
         'watch_queued': 'target_busy', 'watch_routing': [0, 'target_busy'], 'watch_refused': [1, 'target_busy'],
         'watch_gone': 'admitted', 'lost': 'project_busy', 'lost_record_expired': 'project_busy',
-        'environment_closed': 'project_busy', 'scope_stopping': 'project_busy', 'worker_job': 'project_busy',
-        'worker_sandbox_job': 'project_busy', 'worker_loss': ['project_busy', False], 'no_pid': 'project_busy',
-        'checkpoint_torn': 'ownership_unknown', 'proven_ends': 'admitted', 'after_reset': 'project_mismatch',
+        'environment_closed': 'project_busy', 'scope_stopping': 'project_busy',
+        'worker_sandbox_job': 'project_busy', 'record_torn': 'ownership_unknown',
+        'reset_elsewhere': 'admitted', 'reset_into_project': ['project_busy', 'project_busy'], 'proven_ends': 'admitted', 'after_reset': 'project_mismatch',
         'wrong_project': 'project_mismatch', 'not_local': 'unsupported_session',
         'wrong_seq': 'sequence_mismatch', 'bad_params': ['invalid_params'] * 5,
         's12': 'admitted', 'replay_while_busy': 'admitted', 'replay_other_condition': 'admission_conflict',
         'plain_same_id': 'admission_conflict', 'plain_while_busy': 'admitted', 'running_turn': 'target_busy',
         'race_own': 'target_busy', 'race_unrelated': 'admitted', 'race_unknown': 'ownership_unknown', 'two_senders': 1}
     # Refused prompts left no row; the replay added none.
-    assert ran[:-1] == ['first', 's1', 's2', 's4', 's11', 's14', 's15', 's12', 'person', 'block', 'race_unrelated'] and ran[-1] in 'ab', ran
+    assert ran[:-1] == ['first', 's1', 's2', 's4', 's11', 's14', 's15', 's17', 's12', 'person', 'block', 'race_unrelated'] and ran[-1] in 'ab', ran
 
 
-def test_a_restart_keeps_a_jobs_owner_and_reports_what_it_lost(tmp_path, monkeypatch):
-    """A gateway that crashes after a handoff re-adopts the job under its new owner; a job it cannot re-adopt or
-    prove ended is remembered across later restarts, without its command."""
+def _records(home, registry):
+    return {job['session_id']: job for job in registry.live_jobs([home], settle=True)[0]}
+
+
+def test_a_jobs_record_outlives_its_table_and_checkpoint_until_it_is_gone(tmp_path, monkeypatch):
+    """A handed-over host job and a sandbox job across a crash, a lost checkpoint and two recoveries."""
     from terminal_backends import process_registry as module
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_SESSION_ID', 'someone-else')  # the process-wide mirror of whichever turn wrote it last
-    path = tmp_path / 'processes.json'
     first = module.ProcessRegistry()
     job = first.spawn_local(shlex.quote(sys.executable) + ' -c "import time; time.sleep(60)"', cwd=str(tmp_path),
                             task_id='sa-1', owner_task_id='sa-1')
@@ -62,114 +63,74 @@ def test_a_restart_keeps_a_jobs_owner_and_reports_what_it_lost(tmp_path, monkeyp
         assert (job.origin_session_id, job.owner_session_id) == ('', ''), 'an unbound spawn guessed its owner'
         assert first.transfer_ownership(job.id, from_owner='sa-1', to_owner='lead', to_task_id='lead', to_session_key='lead',
                                         to_session_id='lead', note='secret-note')
-        entries = json.loads(path.read_text())
-        entries.append({**entries[0], 'session_id': 'proc_sandboxed', 'pid_scope': 'sandbox', 'command': 'secret-command'})
-        path.write_text(json.dumps(entries))
-
-        second = module.ProcessRegistry()
-        assert second.recover_from_checkpoint() == 1
-        adopted = second._running[job.id]
-        assert adopted.owner_session_id == 'lead' and [step['to_session_id'] for step in adopted.handoffs] == ['lead']
-        assert {gap['owner_session_id'] for gap in second.recovery_gaps.values()} == {'lead'}
-        gaps = (tmp_path / 'processes.unrecovered.json').read_text()
-        assert 'proc_sandboxed' in gaps and 'secret' not in gaps
-
-        third = module.ProcessRegistry()  # the entry left processes.json at the last write; the gap did not
-        third.recover_from_checkpoint()
-        assert set(third.recovery_gaps) == {'proc_sandboxed'}
-        path.write_text('{"torn')
-        fourth = module.ProcessRegistry()
-        fourth.recover_from_checkpoint()
-        assert set(fourth.recovery_gaps) == {'proc_sandboxed', 'checkpoint'}
-        assert os.path.realpath(tmp_path) in {os.path.realpath(home) for home in fourth.recovered_homes}
+        boxed = module.ProcessSession(id='proc_boxed', command='secret-command', pid=os.getpid(), pid_scope='sandbox', owner_session_id='lead')
+        first._running[boxed.id] = boxed
+        first._record_job(boxed)
+        first._write_checkpoint()
+        for restart in range(3):
+            second = module.ProcessRegistry()
+            assert second.recover_from_checkpoint() == (restart < 2)
+            assert {sid: (row['owner_session_id'], row['lost']) for sid, row in _records(tmp_path, second).items()} == {
+                job.id: ('lead', False), 'proc_boxed': ('lead', True)}
+            if restart < 2:
+                assert [step['to_session_id'] for step in second._running[job.id].handoffs] == ['lead']
+            if restart == 1:
+                (tmp_path / 'processes.json').unlink()  # what a container boot does
+        assert not any('secret' in path.read_text() for path in (tmp_path / 'process-jobs').iterdir())
     finally:
         first.kill_process(job.id)
+    assert set(_records(tmp_path, second)) == {'proc_boxed'}
 
 
-@pytest.mark.parametrize('name', ['processes.json', 'processes.unrecovered.json'])
-@pytest.mark.parametrize('text, whole', [('[]', True), ('{}', False), ('[{}]', False), ('[7]', False),
-    ('[{"session_id": "proc_a", "pid": 1, "host_start_time": "x"}]', False), ('{"torn', False)])
-def test_a_malformed_process_record_is_unresolved_work_across_restarts(tmp_path, monkeypatch, name, text, whole):
+@pytest.mark.parametrize('scope', ['sandbox', 'host'])
+def test_a_job_started_before_there_were_records_is_of_unknown_owner(tmp_path, monkeypatch, scope):
     from terminal_backends.process_registry import ProcessRegistry
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    (tmp_path / name).write_text(text)
-    for _restart in range(2):
-        registry = ProcessRegistry()
-        assert registry.recover_from_checkpoint() == 0
-        assert (not registry.recovery_gaps) is whole, registry.recovery_gaps
+    (tmp_path / 'processes.json').write_text(json.dumps([{'session_id': 'proc_old', 'pid': os.getpid(), 'pid_scope': scope}]))
+    registry = ProcessRegistry()
+    registry.recover_from_checkpoint()
+    assert _records(tmp_path, registry)['proc_old']['owner_session_id'] == ''
 
 
-def test_a_failed_scope_stop_is_unresolved_until_the_scope_stops(tmp_path, monkeypatch):
+def test_a_failed_scope_stop_holds_until_the_scope_stops(tmp_path, monkeypatch):
     from terminal_backends import process_registry as module
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     stops = iter([False, True])
     monkeypatch.setattr(module, '_stop_systemd_unit', lambda unit: next(stops))
     registry = module.ProcessRegistry()
-    session = module.ProcessSession(id='proc_scope', command='secret', systemd_unit='u.scope', exited=True, owner_session_id='lead')
-    registry._finished[session.id] = session
+    session = module.ProcessSession(id='proc_scope', command='c', pid=2 ** 22 + 7, systemd_unit='no-such-hq21.scope', owner_session_id='lead')
+    registry._running[session.id] = session
+    registry._record_job(session)
+    registry._finish_exited(session, 0)
+    assert not registry.live_jobs([tmp_path])[0]
     registry.kill_process(session.id)
-    later = module.ProcessRegistry()
-    later.recover_from_checkpoint()
-    assert later.recovery_gaps['proc_scope']['owner_session_id'] == 'lead'
+    assert [job['owner_session_id'] for job in module.ProcessRegistry().live_jobs([tmp_path])[0]] == ['lead']
     registry.kill_process(session.id)
-    assert not registry.recovery_gaps and json.loads((tmp_path / 'processes.unrecovered.json').read_text()) == []
-
-
-def test_an_older_checkpoint_snapshot_never_overwrites_a_handoff(tmp_path, monkeypatch):
-    """A writer about to save waits while a handoff happens; what it then saves names the new owner."""
-    from hermes_cli import active_sessions
-    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    registry = ProcessRegistry()
-    registry._running['proc_a'] = ProcessSession(id='proc_a', command='c', pid=os.getpid(), task_id='sa-1', owner_task_id='sa-1', owner_session_id='child')
-    waiting, go, enter = threading.Event(), threading.Event(), active_sessions._FileLock.__enter__
-
-    def slow(self):
-        if threading.current_thread().name == 'older':
-            waiting.set()
-            assert go.wait(10)
-        return enter(self)
-    monkeypatch.setattr(active_sessions._FileLock, '__enter__', slow)
-    older = threading.Thread(target=registry._write_checkpoint, name='older')
-    older.start()
-    assert waiting.wait(10)
-    assert registry.transfer_ownership('proc_a', from_owner='sa-1', to_owner='lead', to_task_id='lead', to_session_key='lead', to_session_id='lead')
-    go.set()
-    older.join(10)
-    assert [entry['owner_session_id'] for entry in json.loads((tmp_path / 'processes.json').read_text())] == ['lead']
+    assert not registry.live_jobs([tmp_path])[0]
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX sandbox shell')
-@pytest.mark.parametrize('trap, refusal, status, unresolved', [
-    ('', None, 'killed', False), ("trap '' TERM; ", None, 'killed', True), ('', 'refused', 'error', False),
-    ('', UNANSWERED_PREFIX, 'error', True)])
-def test_a_sandbox_kill_is_proven_or_stays_unresolved(tmp_path, monkeypatch, trap, refusal, status, unresolved):
+def test_a_sandbox_stop_is_proven_or_the_job_still_holds(tmp_path, monkeypatch):
     from terminal_backends.process_registry import ProcessRegistry
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
 
     class Shell:
-        refusal, done = None, False
-
         def execute(self, script, **_kwargs):
-            kill = script.startswith('kill')
-            assert not kill or self.done or registry.recovery_gaps, 'signalled before it was unresolved'
-            if self.refusal:
-                return {'returncode': 126, 'output': self.refusal}
-            done = subprocess.run(['sh' if kill else 'bash', '-c', script], capture_output=True, text=True, cwd=tmp_path, check=False)
+            done = subprocess.run(['bash' if 'nohup' in script else 'sh', '-c', script], capture_output=True, text=True, cwd=tmp_path, check=False)
             return {'returncode': done.returncode, 'output': done.stdout}
-
-        def not_run(self, reply):
-            return reply['returncode'] == 126
     registry, env = ProcessRegistry(), Shell()
-    os.mkfifo(tmp_path / 'ready')
-    session = registry.spawn_via_env(env, trap + 'echo > ready; for _ in {1..300}; do sleep 0.1; done')
-    try:
-        (tmp_path / 'ready').read_text()  # returns once the trap is installed
-        env.refusal = refusal
-        assert registry.kill_process(session.id)['status'] == status
-        assert (session.id in registry.recovery_gaps) is unresolved
-        assert (session.id in registry._running) is bool(refusal)
-    finally:
-        session.exited = True
-        env.refusal, env.done = None, True
-        env.execute(f'kill -9 -- -{session.pid}')
+    for name, trap in (('plain', ''), ('deaf', "trap '' TERM; ")):
+        os.mkfifo(tmp_path / name)
+        session = registry.spawn_via_env(env, trap + f'echo > {name}; for _ in {{1..300}}; do sleep 0.1; done')
+        try:
+            (tmp_path / name).read_text()  # returns once the trap is installed
+            assert registry.kill_process(session.id)['status'] == 'killed'
+            assert list(_records(tmp_path, registry)) == ([session.id] if trap else [])
+        finally:
+            env.execute(f'kill -9 -{session.pid}')
+    # The job that outlasted its kill has ended since.
+    for _ in range(50):
+        if not _records(tmp_path, registry):
+            break
+        time.sleep(0.1)
+    assert not _records(tmp_path, registry)
