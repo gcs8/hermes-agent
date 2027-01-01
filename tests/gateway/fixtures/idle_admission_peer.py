@@ -46,7 +46,7 @@ async def probe():
     from hermes_cli.container_boot import reconcile_profile_gateways
     from hermes_cli.dashboard_auth.ws_tickets import mint_ticket
     from persistence.conversation.sessions import NewSession, SessionLineageKind
-    from terminal_backends import process_registry as module
+    from terminal_backends import process_job_records, process_registry as module
     from terminal_backends.process_job_records import RUN_ID
     from terminal_backends.process_registry import ProcessSession, process_registry
     from tests.gateway.fixtures.local_recovery_probe import rpc
@@ -238,15 +238,16 @@ async def probe():
             # Its reader finishes a scoped job on the first signal, before the scope has stopped.
             first = await asyncio.to_thread(subprocess.Popen, [sys.executable, '-c', 'input()'], stdin=subprocess.PIPE)
             scoped, loop = tracked('proc_scoped', systemd_unit='u.scope', pid=first.pid), asyncio.get_running_loop()
-            originals = process_registry._signal_kill, module._stop_systemd_unit
+            originals = process_registry._signal_kill, module._stop_systemd_unit, process_job_records._scope_gone
 
             def signalled(session, consume_output):
                 first.communicate(b'\n')
                 process_registry._finish_exited(session, 0)
                 out['scope_stopping'] = asyncio.run_coroutine_threadsafe(send('s15'), loop).result(30)
             process_registry._signal_kill, module._stop_systemd_unit = signalled, lambda unit: True
+            process_job_records._scope_gone = lambda unit: False  # a real systemd would say that this unit doesn't exist
             await asyncio.to_thread(process_registry.kill_process, scoped.id)
-            process_registry._signal_kill, module._stop_systemd_unit = originals
+            process_registry._signal_kill, module._stop_systemd_unit, process_job_records._scope_gone = originals
 
             # Another live interpreter's sandbox job: a container boot, a second recovery and this gateway's own
             # checkpoint writes change nothing, and its ordinary exit there frees the project.
