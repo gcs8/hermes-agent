@@ -47,7 +47,6 @@ async def probe():
     from hermes_cli.dashboard_auth.ws_tickets import mint_ticket
     from persistence.conversation.sessions import NewSession, SessionLineageKind
     from terminal_backends import process_job_records, process_registry as module
-    from terminal_backends.process_job_records import RUN_ID
     from terminal_backends.process_registry import ProcessSession, process_registry
     from tests.gateway.fixtures.local_recovery_probe import rpc
     from tools.process_registry_handoff import handoff_process
@@ -126,7 +125,7 @@ async def probe():
             process_registry.recover_from_checkpoint()
             # Nor of jobs an older version left without a record, until the operator says there are none.
             out['unconfirmed'] = await send('s1')
-            (home / 'process-jobs' / 'confirmed').write_text(RUN_ID)
+            (home / 'process-jobs' / 'confirmed').write_text(process_job_records.RUN_ID)
             out['idle'] = await send('s1')
 
             unrelated = job(other)
