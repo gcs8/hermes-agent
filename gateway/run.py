@@ -2757,9 +2757,9 @@ def _format_gateway_process_notification(evt: dict) -> str | None:
     return None
 
 
-def _drain_gateway_watch_events(completion_queue) -> list[dict]:
+def _drain_gateway_watch_events(completion_queue, *, hold: bool = False) -> list[dict]:
     """Drain gateway-owned watch events. Events left for another consumer go back while ``take_ready``
-    still holds them, so a stop gate counting pending notices never sees one as gone."""
+    still holds them: a stop gate never sees one as gone. ``hold``: the caller releases the returned ones."""
     from agent.completion_notices.awaiting import release, take_ready
     from gateway.session_finite import held_for_finite_turn
     from agent.completion_notices.rendering import WAKE_NOTICE_KINDS
@@ -2775,7 +2775,7 @@ def _drain_gateway_watch_events(completion_queue) -> list[dict]:
                               "heartbeat", *WAKE_NOTICE_KINDS}:
                 watch_events.append(evt)
     finally:
-        release(ready)
+        release([evt for evt in ready if not (hold and any(evt is kept for kept in watch_events))])
     return watch_events
 
 

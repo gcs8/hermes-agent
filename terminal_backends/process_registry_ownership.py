@@ -2,8 +2,9 @@
 
 import subprocess
 import threading
+import time
 from contextlib import suppress
-from typing import Any
+from typing import Any, Optional
 
 from gateway.systemd_scope import _is_supervised_gateway_process, _stop_systemd_unit
 from hermes_cli.process_identity import own_process_groups, release_process_groups, spawn_owned
@@ -52,6 +53,29 @@ class ProcessOwnershipMixin:
         if self._owns_job(session.persist_on_release):
             own_process_groups([pty_proc.pid])
             session._owned_pgid = pty_proc.pid
+
+    def transfer_ownership(self, session_id: str, *, from_owner: str, to_owner: str, to_task_id: str,
+                           to_session_key: str, to_session_id: str = "", note: str = "") -> Optional[Any]:
+        """Move a RUNNING process from one owner to another under the registry lock. Ownership is the ``owner_task_id``
+        field: completion notices are stamped from it at exit time and teardown kills by it, so flipping it here is the
+        whole transfer. ``to_session_id`` is the new owner's session (empty: unknown) and the change joins ``handoffs``;
+        both reach its record, so a restart keeps the new owner. Returns the session, or None when it is unknown,
+        already exited, or not owned by ``from_owner`` (the caller must not report a transfer that did not happen)."""
+        registry: Any = self  # the subclass supplies the table, its lock and the checkpoint
+        session = registry.get(session_id)
+        with registry._lock:
+            if session is None or session.exited or session.owner_task_id != from_owner:
+                return None
+            session.handoffs = [*session.handoffs, {
+                "at": time.time(), "from_owner": from_owner, "to_owner": to_owner,
+                "from_session_id": session.owner_session_id, "to_session_id": to_session_id}]
+            session.owner_task_id = to_owner
+            session.owner_session_id = to_session_id
+            session.task_id = to_task_id
+            session.session_key = to_session_key
+            session.handoff_note = note
+        registry._job_changed_hands(session)
+        return session
 
     def _take_handoff_group(self, session: Any, proc: subprocess.Popen) -> None:
         """A foreground command that yields to background hands its supervised group over with the

@@ -6180,14 +6180,48 @@ export interface CanonicalApprovalParams {
   choice: string
   include?: number[] | null
 }
-export interface CanonicalSteerQueuedParams {
+/** One prompt from an automated sender. ``submission_id`` is the retry key; a retry must repeat every field. */
+export interface CanonicalSubmitIfIdleParams {
   profile?: string | null
   session_id: string
-  admission_id: string
+  text: string
+  submission_id: string
+  expected_project_id: string
+  after_seq: number
+  queued?: false
 }
 export interface CanonicalSessionParams {
   profile?: string | null
   session_id: string
+}
+export interface CanonicalIdleState {
+  project_id: string | null
+  latest_completed_seq: number
+  idle: boolean
+  hold_reason: 'target_busy' | 'project_busy' | 'ownership_unknown' | null
+  work: CanonicalLiveWork[]
+}
+/** One live background job. ``origin_session_id`` started it, ``owner_session_id`` owns it now, in conversation ``conversation_id``; null when unproved, or when it is another conversation's and the caller is not the gateway's operator. */
+export interface CanonicalLiveWork {
+  id: string
+  kind: string
+  state: string
+  relation: 'target' | 'project' | 'unrelated' | 'unknown'
+  origin_session_id: string | null
+  owner_session_id: string | null
+  conversation_id: string | null
+  project_id: string | null
+  handoffs: CanonicalWorkHandoff[]
+}
+export interface CanonicalWorkHandoff {
+  at: number
+  from_session_id: string
+  to_session_id: string
+}
+export interface CanonicalSteerQueuedParams {
+  profile?: string | null
+  session_id: string
+  admission_id: string
 }
 export interface CanonicalSessionHandle {
   ref: CanonicalSessionRef
@@ -8174,6 +8208,8 @@ export interface CanonicalRpcMethods {
   'prompt.history.add': { params: PromptHistoryAddParams; result: PromptHistoryAddResult }
   /** The machine owner's prompt history (`<profile home>/.hermes_history`, the file the classic CLI and the TUI complete from), for Desktop's composer suggestions. A prompt with a credential shape is left out. */
   'prompt.history.list': { params: ProfileParams; result: PromptHistoryListResult }
+  /** What prompt.submit_if_idle would read now. Advice only: it can be stale on arrival. */
+  'prompt.idle_state': { params: CanonicalSessionParams; result: CanonicalIdleState }
   /** Current receipt of one admission the caller submitted (or controls). */
   'prompt.receipt': { params: PromptReceiptParams; result: PromptReceiptResult }
   /** Check a held execution after automatic checks end. Never discard or retry its input. */
@@ -8187,6 +8223,8 @@ export interface CanonicalRpcMethods {
   /** Hand a still-queued admission's text to the running turn's agent as a steer. The admission reads 'started' with that turn (pending snapshots mark it 'steering') and never runs on its own; it settles terminal 'steered' when the turn completes with its text, else 'interrupted' (its completion frame says 'cancelled', as an interrupted turn's does); a text the turn never consumed goes back to its queue place. Refusals: admission_started (after a delivered transfer ended 'interrupted': field admission_id, detail 'steer_evidence=<state>: ...', as prompt.receipt answers it), session_idle, steer_unavailable (no agent to take it: the admission stays queued), unsupported_control, not_found. */
   'prompt.steer_queued': { params: CanonicalSteerQueuedParams; result: AdmissionStatus }
   'prompt.submit': { params: CanonicalSubmitParams; result: CanonicalSubmitResult }
+  /** Admit a prompt only while the session is idle and every live background job provably belongs to another project's conversation, decided inside the admission write. Refusals, with nothing admitted: project_mismatch, sequence_mismatch, target_busy, project_busy, ownership_unknown, unsupported_session. A caller must never fall back to prompt.submit. */
+  'prompt.submit_if_idle': { params: CanonicalSubmitIfIdleParams; result: AdmissionStatus }
   /** One file's retained checkpoint versions, and with a hash that version's content and diff. */
   'rollback.file_history': { params: RollbackFileHistoryParams; result: RollbackFileHistoryResult }
   /** Replace one file with a checkpoint version, unless it changed since current_hash was read. */
@@ -8268,6 +8306,7 @@ export const CANONICAL_RPC_METHODS = [
   'prompt.cancel',
   'prompt.history.add',
   'prompt.history.list',
+  'prompt.idle_state',
   'prompt.receipt',
   'prompt.recheck_detached_hold',
   'prompt.replace_queued',
@@ -8275,6 +8314,7 @@ export const CANONICAL_RPC_METHODS = [
   'prompt.resume_queue',
   'prompt.steer_queued',
   'prompt.submit',
+  'prompt.submit_if_idle',
   'rollback.file_history',
   'rollback.file_restore',
   'rollback.session_diff',

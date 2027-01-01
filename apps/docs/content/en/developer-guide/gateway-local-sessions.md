@@ -100,6 +100,51 @@ admission, not inference completion. Closing every viewer leaves the execution a
 pending approval alive. A new viewer can resume the same identity and answer through
 `approval.respond({session_id, execution_generation, prompt_id, choice})`.
 
+### Automated senders: `prompt.submit_if_idle`
+
+A script that starts work in someone else's chat cannot check first and then call `prompt.submit`:
+a job can start, end or change hands in between. `prompt.submit_if_idle({session_id, submission_id,
+text, expected_project_id, after_seq})` decides inside the admission's own database write. It admits
+the prompt only when the stored project matches, `after_seq` is the highest `sequence` of an ended
+admission (`0` when none), the session has no unfinished turn, and every live background process,
+delegation, subagent and side agent provably belongs to a conversation of another project (or of none).
+An undelivered result holds the session it is for. A child result or automatic resume still owed to the session holds until it is
+delivered or cancelled. A `/reset` puts a new conversation behind the same id, so that id answers
+`project_mismatch` from then on. Its refusals admit nothing: `project_mismatch`, `sequence_mismatch`,
+`target_busy`, `project_busy`, `ownership_unknown` (a job whose owner cannot be proven holds) and
+`unsupported_session` (messaging, API, scheduled and managed-worker sessions). An exact retry replays
+the original receipt. A gateway without the method answers `-32601`; never fall back to `prompt.submit`.
+
+`prompt.idle_state({session_id})` returns what that check would read now: the stored project,
+`latest_completed_seq` and each live job's id, kind, state, starting session, current owner,
+conversation, project and handoffs, never what it runs. It is advice and can be stale on arrival.
+
+Every background process has a small record, `process-jobs/<id>.json` in the agent's home, that names the
+sessions that started and own it, never its command. It is written before the process starts and removed when the
+process is proven gone: its exit was read, a stop was confirmed, or its PID and systemd scope no longer exist. Until
+then it holds, also after a restart, a crash during the launch, or a container boot that clears `processes.json`.
+
+A result that is not delivered yet holds its own session only, not the other sessions of its project. A standalone
+`hermes serve` or `hermes dashboard` in `dashboard.sessions: legacy` mode runs chats in its own process, where the gateway cannot see such
+a result. So a session that one has open holds (`open_chat <session>`) until that server lets go of it: close the chat there.
+
+Three holds end only by hand, and the refusal's `detail` says how:
+
+- `jobs without a record are not ruled out`: every start of the gateway, and every job whose record could not be written
+  (a full disk). Make sure that no background job without a record is left, on the host and in its sandboxes, and that no older Hermes runs
+  on this home. After restoring an older `state.db`, make sure that no background job is left at all: the restored sessions may
+  name other projects. Then write the run ID from the message into `process-jobs/confirmed`. It is random, kept in memory only and made anew
+  by each start, so a confirmation never outlives the run it was given for.
+- `lost_process <id>` with a file to delete: nothing here can check this job any more, usually one in a sandbox that outlived a crash of
+  the gateway, or a sandbox launch that failed without saying whether the job started. Look in that sandbox (`docker exec <container> ps`).
+  Once the job has ended, or the container is gone, delete `process-jobs/<id>.json`.
+- `lost_process <id>` that asks for a restart: the same, but the job's record could not be written. Once it has ended, restart the gateway.
+
+A gateway that serves more than one profile refuses (`unsupported_session`), and a hosted agent's background job
+removes the confirmation. `prompt.submit` is not affected by any of this, and background jobs start as before with one exception: while
+`process-jobs/confirmed` exists, a job that can neither be recorded nor take that file away (a read-only folder) is refused with an error
+that names the folder.
+
 ## Deliberate behavior change: shared operator access
 
 Verified operators of the same agent's gateway may attach to canonical local sessions

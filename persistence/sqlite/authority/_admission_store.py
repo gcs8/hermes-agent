@@ -24,6 +24,7 @@ from persistence.core.errors import AuthorityRefusal
 
 from .._schema import _delete_meta, _meta_row
 from ..conversation._store.turn_clock import sync_turn_clock
+from ._admission_idle import check_idle
 from ._admission_owner import authorize_admission, close_discarded_turn
 from ._queue_hold import add_held, held_requests, inherit_hold, release_hold, resume_hold
 from ._runtime import (
@@ -84,13 +85,13 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                         request_id: str, payload: Mapping[str, Any], intent: str = 'queue',
                         gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
                         hosted=None, fold=None, resumes_hold=False, inherits_hold_from=None,
-                        hold_result=None) -> tuple[dict, bool]:
+                        hold_result=None, idle=None) -> tuple[dict, bool]:
     """Admit input; ``(row, created)``. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every
     attempt) refuses a NEW write after the queue cap, then the typed extras run in the same write before the insert. Exact
     existing and terminal replays bypass both; ``replaces`` runs its replay check on the exact live replay. Only the
     write creating the row touches the queue hold: a held request this one replaces (``replaces``, ``supersedes``,
     ``fold``) or moves from (``inherits_hold_from``) holds this one, ``resumes_hold`` releases it; ``hold_result``
-    receives that outcome from the same transaction."""
+    receives that outcome from the same transaction. ``idle`` refuses unless the target is idle in this transaction."""
     for value in (principal_id, session_id, request_id):
         _text(value)
     if intent not in ('queue', 'steer', 'redirect'):
@@ -128,6 +129,8 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             )
             raise AuthorityRefusal('queue_full')
         raise_gate(gate)
+        if idle is not None:
+            check_idle(conn, session_id, idle)
         authorize_admission(holder, conn, epoch=epoch, principal_id=principal_id, session_id=session_id,
                             request_id=request_id, replaces=replaces, supersedes=supersedes,
                             api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold)

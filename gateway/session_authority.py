@@ -1053,7 +1053,7 @@ class SessionAuthority:
 
     async def submit(self, actor: SessionActor, request: Submission, *, queue_while_restarting=False,
                      _kanban_card=None, replaces=None, supersedes=None, api_target=None, hosted=None,
-                     resumes_hold=False, stops=None):
+                     resumes_hold=False, stops=None, idle=None):
         """``queue_while_restarting``: the caller is an interactive client attached to a restart's
         after-turn wait, which commits the input queued for the next owner. Machine callers (a2a,
         kanban, hosted rooms) keep the plain ``runtime_draining`` refusal and retry against the next
@@ -1063,7 +1063,7 @@ class SessionAuthority:
         only): committed as ``kanban_card_v1``, it lets a card attempt lost across an owner restart
         settle interrupted (#134889 KB-8). Never a payload field: a client cannot supply it.
 
-        See ``AdmissionRepository.admit`` for the typed write checks. ``resumes_hold`` marks a person's new input: only
+        See ``AdmissionRepository.admit`` for the typed write checks (``idle``: ``prompt.submit_if_idle``). ``resumes_hold`` marks a person's new input: only
         a fresh commit resumes the queue or interrupts its target. ``stops``: ``hold_stops`` when a caller got it."""
         cancel_turn_warmup(self.runner)
         received = TurnTrace(session_id=request.ref.session_id)  # per-turn hop trace (agent.stream_diag)
@@ -1081,10 +1081,10 @@ class SessionAuthority:
                 return session_input_cancel.cancelled_input_receipt(self, actor, request) or await self._submit(
                     actor, request, stops=stops, queue_only=queue_while_restarting is True, _kanban_card=_kanban_card,
                     replaces=replaces, supersedes=supersedes, api_target=api_target, hosted=hosted,
-                    resumes_hold=resumes_hold, _trace=received)
+                    resumes_hold=resumes_hold, _trace=received, idle=idle)
 
     async def _submit(self, actor, request, *, stops, queue_only=False, _kanban_card=None, replaces=None, supersedes=None,
-                      api_target=None, hosted=None, resumes_hold=False, _trace=None):
+                      api_target=None, hosted=None, resumes_hold=False, _trace=None, idle=None):
         self._require_admission_open(queue_only=queue_only)
         if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
                 'text', 'attachments', 'finite', 'unattended', 'hermes_launched', 'surface', 'voice_context', 'interrupted',
@@ -1105,7 +1105,7 @@ class SessionAuthority:
             return admission_row(store.admissions.find(principal_id=actor.subject, session_id=request.ref.session_id,
                                                        request_id=request.request_id))
         payload = {'text': request.payload['text'], **finite, **admit_surface(request.payload),
-                   **admit_display(request.payload), **admit_cli_turn(request.payload)}
+                   **admit_display(request.payload), **admit_cli_turn(request.payload), **(idle.stored() if idle else {})}
         live = self.sessions[request.ref.session_id]
         source, attachments = live.source, request.payload.get('attachments')
         if _kanban_card is not None:
@@ -1133,7 +1133,7 @@ class SessionAuthority:
                         request_id=request.request_id, payload=payload,
                         intent='redirect' if request.interrupt_admission_id else request.intent,
                         gate=self.gate_refusal(queue_only=queue_only), replaces=replaces, supersedes=supersedes,
-                        api_target=api_target, hosted=hosted, resumes_hold=lifts, hold_result=decision)
+                        api_target=api_target, hosted=hosted, resumes_hold=lifts, hold_result=decision, idle=idle)
                 except Exception:
                     release_refused_capture(self, request, payload)
                     raise
