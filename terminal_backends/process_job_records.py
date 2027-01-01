@@ -1,44 +1,51 @@
-"""Who a live background job belongs to: one small file per job, ``process-jobs/<id>.json`` in the agent's home.
+"""Which background jobs may still run, and whose they are: one small file per job, ``process-jobs/<id>.json`` in the agent's home.
 
-``processes.json`` is for re-adopting jobs: every interpreter rewrites it whole, recovery drops what it cannot adopt
-and a container boot deletes it. None of that says a job ended, so ``prompt.submit_if_idle`` never reads it. A job's
-own file is written before anything can observe its end, names the sessions that started and own it (never its
-command), and goes only once the job is proven gone: its exit was collected, a stop was confirmed, or its host PID
-and scope no longer exist. Whoever started the job, and whoever restarts since, the file stays until then; removing
-it by hand is the operator's statement that the job no longer runs. Nothing here decides what is adopted or killed.
+``prompt.submit_if_idle`` reads these. ``processes.json`` is for re-adopting jobs: every interpreter rewrites it whole,
+recovery drops what it cannot adopt and a container boot deletes it, so a job missing there may still run.
+
+* A job's file is written before the job starts and names the sessions that started and own it, never its command.
+  A launch whose outcome is unknown leaves it.
+* It goes on proof only: the job's exit was read, its stop was confirmed where it ran, or its host PID and scope are
+  gone. A lost environment or a missing PID file proves nothing. Removing it by hand states that the job ended.
+* ``process-jobs/confirmed`` holds the number of the gateway run (the store's epoch) in which every job is known to have
+  a file. The operator writes it once, when no job of a version without these files is left. Each start carries it to
+  its own number, unless such a version ran in between, and a job that cannot be recorded removes it.
+
+Nothing here decides what is started, adopted or killed.
 """
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import threading
-from typing import Any, Iterable
+from typing import Any, Iterator
 
 from gateway.systemd_scope import systemd_user_bus_env
-from hermes_constants import assert_named_profile_home_live, get_hermes_home, hermes_home_key
+from hermes_constants import assert_named_profile_home_live, get_hermes_home
 from hermes_dir_acl import make_user_dir
 from utils import atomic_json_write
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
 JOB_RECORDS_DIR = "process-jobs"
+CONFIRMED = "confirmed"
 _FIELDS = ("pid", "pid_scope", "host_start_time", "systemd_unit", "origin_session_id", "owner_session_id", "handoffs")
-_STOPPED = "__hermes_stopped__"
+_GONE = "__hermes_job_gone__"
 
 
-def confirm_stop_command(pid: int, *, tries: int = 10) -> str:
-    """Shell that prints ``_STOPPED`` once neither *pid* nor its group is left (a group is ``-pid`` with no ``--``
-    before it: dash and busybox refuse that)."""
-    return (f"for _ in {' '.join(map(str, range(tries)))}; do kill -0 -{pid} 2>/dev/null || kill -0 {pid} 2>/dev/null || "
-            f"{{ echo {_STOPPED}; break; }}; sleep 0.2; done")
-
-
-def stop_confirmed(reply: Any) -> bool:
-    return isinstance(reply, dict) and _STOPPED in str(reply.get("output") or "").split()
+def job_gone_command(pid: int | None, exit_path: str, *, tries: int = 1) -> str:
+    """Shell that prints ``_GONE`` once neither *pid* nor its group exists. Only "No such process" counts: a process of
+    another user refuses the signal too. (A group is ``-pid`` with no ``--`` before it: dash and busybox refuse that.)
+    A launch that never answered left no *pid*; there the wrapper's exit file says that the job ran to its end."""
+    if pid is None:
+        return f"[ -s {shlex.quote(exit_path)} ] && echo {_GONE}"
+    return (f"LC_ALL=C; for _ in {' '.join(map(str, range(tries)))}; do case \"$(kill -0 -{pid} 2>&1; kill -0 {pid} 2>&1)\" in "
+            f"*'o such process'*'o such process'*) echo {_GONE}; break;; esac; sleep 0.2; done")
 
 
 def _scope_gone(unit: str) -> bool:
@@ -50,102 +57,151 @@ def _scope_gone(unit: str) -> bool:
     return shown.returncode == 0 and shown.stdout.strip() in {"inactive", "failed"}
 
 
-def _record_ids(directory: Path) -> list[str]:
+def _read_record(path: Path) -> dict[str, Any] | None:
+    """The record at *path*; one that names no owner when it is unreadable or malformed; None when there is none."""
     try:
-        return sorted(name[:-5] for name in os.listdir(directory) if name.endswith(".json") and name[0] != ".")
+        record = json.loads(path.read_text(encoding="utf-8-sig"))
+        if (record["session_id"] == path.stem and isinstance(record["handoffs"], list)
+                and all(isinstance(record[key], str) for key in ("owner_session_id", "origin_session_id"))
+                and all(isinstance(step["at"], (int, float)) and isinstance(step["from_session_id"], str)
+                        and isinstance(step["to_session_id"], str) for step in record["handoffs"])):
+            return record
     except FileNotFoundError:
-        return []
+        return None
+    except (OSError, ValueError, LookupError, TypeError):
+        pass
+    return {"session_id": path.stem}
+
+
+def withdraw_confirmation(directory: Path | None = None) -> None:
+    """A job starts that no file names: guarded sends stop, for every interpreter on this home, until confirmed again."""
+    path = (directory or get_hermes_home() / JOB_RECORDS_DIR) / CONFIRMED
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:  # a directory that refuses this one is not writable, and ``unrecorded_gap`` asks that too
+        logger.warning("Could not remove %s", path, exc_info=True)
+
+
+def carry_confirmation(home: Any, epoch: int) -> None:
+    """Gateway run *epoch* starts: the confirmation of the run just before it holds for it too. Any other is cleared, so that
+    a restored store cannot count up to it."""
+    directory = Path(home) / JOB_RECORDS_DIR
+    with suppress(OSError, ValueError):
+        make_user_dir(directory, mode=0o700, exist_ok=True)
+        with open(directory / CONFIRMED, "r+", encoding="utf-8") as file:  # in place: a removal meanwhile stays one
+            kept = file.read().strip("\ufeff \r\n") == str(epoch - 1)
+            file.seek(0)
+            file.truncate()
+            file.write(str(epoch) if kept else "")
+
+
+def unrecorded_gap(home: Any, epoch: int) -> str | None:
+    """Why a job without a record may run, or None. Ask after reading the records: a job that could not be recorded
+    removed the confirmation before it started."""
+    directory = Path(home) / JOB_RECORDS_DIR
+    with suppress(OSError, ValueError):
+        if (directory / CONFIRMED).read_text(encoding="utf-8-sig").strip() == str(epoch) and os.access(directory, os.W_OK | os.X_OK):
+            return None
+    return f"jobs without a record are not ruled out: once none is left, write {epoch} into {JOB_RECORDS_DIR}/{CONFIRMED} in the agent's home"
 
 
 class ProcessJobRecordsMixin:
     """The subclass supplies ``get``, ``_kill_process``, ``_detached_host_fate`` and the tables. See ProcessRegistry."""
 
     _job_records_lock = threading.Lock()
-    unrecorded: dict[str, dict[str, Any]]  # records no file holds: a hosted agent's job, a failed write
-    recovered_homes: set[str]  # before recovery, an exit of the previous run may still owe its notice
+    _open_jobs: dict[str, Any]  # every job started or adopted here and not proven gone, whatever table it is in
+    jobs_recovered = False  # until then an exit of the previous run may still owe its notice
 
     def _record_job(self, session: Any) -> None:
-        """Start *session*'s record. An adopted job takes its owner from the one its spawner wrote."""
-        with self._job_records_lock:
-            if not session.sandbox_key and re.fullmatch(r"\w+", session.id):
-                session._job_record = get_hermes_home() / JOB_RECORDS_DIR / f"{session.id}.json"
-                if session.detached and session._job_record.exists():
-                    with suppress(OSError, ValueError, LookupError, TypeError):
-                        known = json.loads(session._job_record.read_text(encoding="utf-8-sig"))
-                        session.origin_session_id, session.owner_session_id, session.handoffs = (
-                            known[key] for key in ("origin_session_id", "owner_session_id", "handoffs"))
-                    return
-            self._save_job(session)
-
-    def _save_job(self, session: Any) -> None:
-        record = {"session_id": session.id, **{key: getattr(session, key) for key in _FIELDS}}
-        self.unrecorded[session.id] = record
-        if session._job_record is None:
+        """Call before *session*'s work starts, and again once its PID is known. Never fails the job."""
+        if session.sandbox_key:  # a hosted agent's job is not this host's to record
+            withdraw_confirmation()
             return
+        path = get_hermes_home() / JOB_RECORDS_DIR / f"{session.id}.json"
+        with self._job_records_lock:
+            self._open_jobs[session.id] = session
+            if not session.detached:
+                self._save_job(session, session._job_record or path)
+            elif session._job_record is None and re.fullmatch(r"\w+", session.id) and (known := _read_record(path)) is not None:
+                # Adopted: its spawner wrote whose it is. Without a file it is of unknown owner, in this memory only.
+                session._job_record = path
+                session.origin_session_id, session.owner_session_id = (known.get(key, "") for key in ("origin_session_id", "owner_session_id"))
+                session.handoffs = known.get("handoffs", [])
+
+    def _job_starting(self, session: Any, exit_path: str = "") -> None:
+        """Record *session* before its work starts. One that has a PID already is a PTY job that failed after it started:
+        its pipe job takes the record over, so nothing names the first."""
+        if session.pid is not None:
+            withdraw_confirmation()
+            session.pid = session.host_start_time = None
+        session._exit_path = exit_path
+        self._record_job(session)
+
+    @contextmanager
+    def _job_launch(self, session: Any, argv: list[str]) -> Iterator[None]:
+        """Record *session* around its ``Popen``. An error that names the program or the folder is Popen's own: nothing was started."""
+        self._job_starting(session)
         try:
-            assert_named_profile_home_live(session._job_record)
-            make_user_dir(session._job_record.parent, mode=0o700, parents=True, exist_ok=True)
-            atomic_json_write(session._job_record, record, mode=0o600)
-        except OSError:
+            yield
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, ValueError) or exc.filename in (argv[0], session.cwd):
+                self._job_over(session)
+            raise
+
+    def _job_launch_refused(self, session: Any, result: dict[str, Any]) -> None:
+        """A sandbox launch answered without a PID. 126: its shell could not run, or not enter its folder. Anything else, and
+        a user's device that did not answer (``not_run``), may have started the job."""
+        if result.get("returncode") == 126 and not hasattr(session.env_ref, "not_run"):
+            self._job_over(session)
+
+    def _save_job(self, session: Any, path: Path) -> None:
+        try:
+            assert_named_profile_home_live(path)
+            make_user_dir(path.parent, mode=0o700, parents=True, exist_ok=True)
+            atomic_json_write(path, {"session_id": session.id, **{key: getattr(session, key) for key in _FIELDS}}, mode=0o600)
+            session._job_record = path
+        except Exception:  # health: allow BLE001 -- the job starts all the same; guarded sends stop
             logger.warning("Could not record background process %s", session.id, exc_info=True)
-        else:
-            self.unrecorded.pop(session.id, None)
+            withdraw_confirmation(path.parent)
 
     def _job_changed_hands(self, session: Any) -> None:
         with self._job_records_lock:
-            if not session._job_ended:
-                self._save_job(session)
+            if session.id in self._open_jobs and session._job_record is not None:
+                self._save_job(session, session._job_record)
 
-    def _job_over(self, session: Any, *, confirmed: bool = False) -> None:
-        """Drop the record of a job whose exit was collected. Not after a stop was sent, which must be *confirmed*:
-        the job's own process can end while the rest of it still runs. Nor for a lost one."""
-        if not confirmed and (session._stop_sent or session.completion_reason == "lost"):
-            return
+    def _job_over(self, session: Any) -> None:
+        """Drop the record of a job proven gone. One that cannot be removed stays open, to be tried again."""
         with self._job_records_lock:
-            session._job_ended = True
-            self.unrecorded.pop(session.id, None)
             if session._job_record is not None:
                 try:
                     session._job_record.unlink(missing_ok=True)
                 except OSError:
                     logger.warning("Could not remove the record of background process %s", session.id, exc_info=True)
+                    return
+            self._open_jobs.pop(session.id, None)
+
+    def _job_exited(self, session: Any) -> None:
+        """An exit was published. It is proof unless a stop was sent (the rest of the job can outlive its first process)
+        or nobody read it: a sandbox also reports -1 for a job whose PID file is missing."""
+        if not session._stop_sent and session.completion_reason != "lost" and (session.pid_scope == "host" or session.exit_code != -1):
+            self._job_over(session)
+
+    def _sandbox_job_gone(self, session: Any, *, tries: int = 1) -> bool:
+        from tools.user_device.routes import without_asking_user  # health: allow PLC0415 -- as terminal_backends.device, only when needed
+        with suppress(Exception), without_asking_user():  # health: allow BLE001 -- a backend's error proves nothing
+            reply = session.env_ref.execute(job_gone_command(session.pid, session._exit_path, tries=tries), cwd="/", timeout=5)
+            return _GONE in str(reply.get("output") or "").split()
+        return False
 
     def recover_from_checkpoint(self) -> int:
-        """Recovery itself is unchanged. It drops a row it cannot adopt and may adopt one no record names (a job started
-        before there were records, a failed write): those get a record here, of unknown owner."""
-        from terminal_backends.process_registry import ProcessSession, _checkpoint_path  # health: allow PLC0415 -- it imports this module
-        registry: Any = self
-        known: set[str] = set()
-        with suppress(OSError):
-            known.update(_record_ids(get_hermes_home() / JOB_RECORDS_DIR))  # first: one of these that ends meanwhile is not recorded again
-        try:
-            rows = json.loads(_checkpoint_path().read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            rows = []
+        """Recovery itself is unchanged. What it adopted without a log gets its owner here."""
         recovered = super().recover_from_checkpoint()  # ty: ignore[unresolved-attribute]  # ProcessCheckpointMixin
-        for row in rows if isinstance(rows, list) else ():
-            if not isinstance(row, dict) or not isinstance(row.get("session_id"), str):
-                continue
-            session = registry._running.get(row["session_id"])
-            scope, unit = row.get("pid_scope", "host"), str(row.get("systemd_unit") or "")
-            if session is None and (scope != "host" or unit) and row["session_id"] not in known:
-                session = ProcessSession(id=row["session_id"], command="", pid=row.get("pid"), pid_scope=scope, systemd_unit=unit,
-                                         host_start_time=row.get("host_start_time"), detached=True)
-            if session is not None and session._job_record is None:
-                self._record_job(session)
-        self.recovered_homes.add(hermes_home_key(get_hermes_home()))
-        return recovered
-
-    def _confirm_late_stops(self) -> None:
-        """Ask again for the sandbox jobs that took longer to end than their kill waited."""
-        from tools.user_device.routes import without_asking_user  # health: allow PLC0415 -- as terminal_backends.device, only when needed
         registry: Any = self
-        for session in list(registry._finished.values()):
-            if (session._stop_confirmed is False and session.completion_reason == "killed" and not session._job_ended
-                    and session.env_ref is not None and not session.sandbox_key):
-                with suppress(Exception), without_asking_user():  # health: allow BLE001 -- a backend's error confirms nothing: the record stays
-                    if stop_confirmed(session.env_ref.execute(confirm_stop_command(session.pid, tries=1), cwd="/", timeout=5)):
-                        self._job_over(session, confirmed=True)
+        for session in list(registry._running.values()):
+            if session.detached and session.id not in self._open_jobs:
+                self._record_job(session)
+        self.jobs_recovered = True
+        return recovered
 
     def kill_process(self, session_id: str, *, source: str = "process.kill", consume_output: bool = True) -> dict:
         """``_kill_process``, keeping the job's record until the stop is confirmed."""
@@ -156,46 +212,51 @@ class ProcessJobRecordsMixin:
         result = registry._kill_process(session_id, source=source, consume_output=consume_output)
         if session is None:
             return result
-        session._stop_confirmed = bool(session._stop_confirmed)  # None until a kill has returned
         if "scope_stop_failed" in result:
-            with self._job_records_lock:  # an exited job's scope may hold survivors: its record returns
-                session._job_ended = False
-                self._save_job(session)
-        elif result.get("status") in {"killed", "already_exited"} and (session.env_ref is None or session._stop_confirmed):
-            self._job_over(session, confirmed=True)
+            self._record_job(session)  # an exited job's scope may hold survivors: its record returns
+        elif session.id in self._open_jobs and result.get("status") in {"killed", "already_exited"}:
+            if session.pid_scope == "host" or self._sandbox_job_gone(session, tries=10 if result["status"] == "killed" else 1):
+                self._job_over(session)
         return result
 
-    def live_jobs(self, homes: Iterable[Any], *, settle: bool = False) -> tuple[list[dict[str, Any]], bool]:
-        """``(records of the jobs not proven gone, whether every directory could be read)``. ``lost`` marks one that
-        nothing shows running. Files and PIDs only; *settle* also asks systemd and sandboxes, and removes the records of gone jobs."""
-        if settle:
-            self._confirm_late_stops()
-        records: list[tuple[dict[str, Any], Path | None]] = [(record, None) for record in list(self.unrecorded.values())]
-        whole = True
-        for directory in (Path(home) / JOB_RECORDS_DIR for home in homes):
-            try:
-                names = _record_ids(directory)
-            except OSError:
-                whole = False
+    def _settle_open_jobs(self) -> None:
+        """Close the jobs no reader follows any more whose end can be proven now. Asks sandboxes."""
+        registry: Any = self
+        for session in list(self._open_jobs.values()):
+            if session.id in registry._running:
                 continue
-            for path in (directory / f"{name}.json" for name in names):
-                try:
-                    record = json.loads(path.read_text(encoding="utf-8-sig"))
-                except FileNotFoundError:
-                    continue
-                except (OSError, ValueError):
-                    record = None
-                if not isinstance(record, dict) or record.get("session_id") != path.stem:
-                    record = {"session_id": path.stem}  # unreadable: a job of unknown owner
-                records.append((record, path))
+            cleared = session._job_record is not None and not session._job_record.exists()  # by the operator
+            if cleared or (session.env_ref is not None and self._sandbox_job_gone(session)):
+                self._job_over(session)
+
+    def live_jobs(self, home: Any, *, settle: bool = False) -> tuple[list[dict[str, Any]], bool]:
+        """``(records of the jobs not proven gone, whether the folder could be read)``. ``lost``: nothing here can tell
+        whether it runs. Memory, files and PIDs only; *settle* also asks sandboxes and systemd, and closes gone jobs."""
+        if settle:
+            self._settle_open_jobs()
+        registry: Any = self
+        directory, whole, names = Path(home) / JOB_RECORDS_DIR, True, set()
+        mine = {session.id: session for session in list(self._open_jobs.values())}
+        try:
+            for _ in range(2):  # a file replaced during one listing (its PID, its owner) may be missing from it
+                names.update(name for name in os.listdir(directory) if name.endswith(".json") and name[0] != ".")
+        except OSError:
+            whole = False
+        records = {name[:-5]: record for name in sorted(names) if (record := _read_record(directory / name)) is not None}
+        records.update((sid, {"session_id": sid, **{key: getattr(session, key) for key in _FIELDS}}) for sid, session in mine.items())
         found = []
-        for record, file in records:
-            running, unit = self._host_job_runs(record), record.get("systemd_unit")
+        for sid, record in records.items():
+            session, unit = mine.get(sid), record.get("systemd_unit")
+            # A followed job runs until its reader publishes the exit. An adopted one without a log is only its PID.
+            followed = session is not None and sid in registry._running and (session.output_log or not session.detached)
+            running = True if followed else self._host_job_runs(record)
             if running is not False or (unit and not (settle and _scope_gone(str(unit)))):
                 found.append({**record, "lost": not running})
-            elif settle and file is not None:
+            elif settle and session is not None:
+                self._job_over(session)
+            elif settle:
                 with suppress(OSError):
-                    file.unlink(missing_ok=True)
+                    (directory / f"{sid}.json").unlink(missing_ok=True)
         return found, whole
 
     def _host_job_runs(self, record: dict[str, Any]) -> bool | None:

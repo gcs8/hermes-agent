@@ -45,7 +45,7 @@ from terminal_backends.process_registry_results import (
     save_completed_result, secret_hider)
 from terminal_backends.process_registry_env_log import (
     fallback_exit_code, log_delta_command, parse_log_delta_reply, unreachable_tick)
-from terminal_backends.process_job_records import ProcessJobRecordsMixin, confirm_stop_command, stop_confirmed
+from terminal_backends.process_job_records import ProcessJobRecordsMixin
 from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
 from terminal_backends.process_registry_wait import ProcessLingerMixin, max_wait_timeout
 from tools.process_registry_stdin import send_pty_eof, write_pty
@@ -165,8 +165,7 @@ class ProcessSession:
     watch_patterns: list[str] = field(default_factory=list)
     heartbeat_seconds: int = 0                  # 0 = off; else a "heartbeat" event every N s while running
     total_output_chars: int = 0                 # Chars ever ingested (the buffer is a rolling tail)
-    # Whose work this is, by the id bound to the spawning call ("": unknown, never a guess from the environment).
-    origin_session_id: str = ""                 # who started it; never changes
+    origin_session_id: str = ""                 # who started it, as bound to the spawning call ("": unknown, never a guess)
     owner_session_id: str = ""                  # who owns it now
     handoffs: list[dict[str, Any]] = field(default_factory=list)  # every ownership change, oldest first
     _heartbeat_last: float = field(default=0.0, repr=False)          # time of the last heartbeat (or spawn)
@@ -185,10 +184,9 @@ class ProcessSession:
     # The last stop of ``systemd_unit`` failed, so its descendants may still be alive; bulk
     # cleanup retries the stop even after the session finished.
     _scope_stop_pending: bool = field(default=False, repr=False)
-    _job_record: Optional[Path] = field(default=None, repr=False)  # this and the next three: ProcessJobRecordsMixin
-    _job_ended: bool = field(default=False, repr=False)
+    _job_record: Optional[Path] = field(default=None, repr=False)  # this and the next two: ProcessJobRecordsMixin
     _stop_sent: bool = field(default=False, repr=False)
-    _stop_confirmed: Optional[bool] = field(default=None, repr=False)
+    _exit_path: str = field(default="", repr=False)  # where a sandbox job's wrapper leaves its exit code
     _lock: threading.Lock = field(default_factory=threading.Lock)
     # Readers cut ``output_buffer``; a cut through a registered secret leaves a fragment no exact scrub
     # matches, so values are masked on the way in. Built in the spawning tool's profile, not the reader's.
@@ -315,7 +313,7 @@ class ProcessRegistry(ProcessJobRecordsMixin, ProcessTerminationMixin, ProcessCh
         self.on_output = None
         self.on_close = None
         self._heartbeat_thread: Optional[threading.Thread] = None
-        self.unrecorded, self.recovered_homes = {}, set()
+        self._open_jobs = {}
 
     # ── heartbeat ───────────────────────────────────────────────────────────
     def arm_heartbeat(self, session: ProcessSession, seconds: int) -> int:
@@ -768,9 +766,10 @@ class ProcessRegistry(ProcessJobRecordsMixin, ProcessTerminationMixin, ProcessCh
         # hang waiting for `q` — default them to cat, honoring any pager the user set.
         pty_env.setdefault("GIT_PAGER", "cat")
         pty_env.setdefault("PAGER", "cat")
+        self._job_starting(session)
         pty_proc = _PtyProcessCls.spawn(pty_argv, cwd=session.cwd, env=pty_env, dimensions=(30, 120))
-        self._own_pty_job(session, pty_proc)
         session.pid = pty_proc.pid
+        self._own_pty_job(session, pty_proc)
         session.host_start_time = self._safe_host_start_time(session.pid)
         session._pty = pty_proc
         self._track_started(session, self._pty_reader_loop, f"proc-pty-reader-{session.id}")
@@ -825,10 +824,11 @@ class ProcessRegistry(ProcessJobRecordsMixin, ProcessTerminationMixin, ProcessCh
         # the scope attaches to the invoked process, not the spawning session.
         output = open_output_log(log) if log else subprocess.PIPE
         try:
-            proc = self._spawn_job(
-                session, spawn_argv, persist_on_release, text=True, cwd=session.cwd, env=spawn_env,
-                encoding="utf-8", errors="replace", stdout=output, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL, **_popen_kwargs)
+            with self._job_launch(session, spawn_argv):
+                proc = self._spawn_job(
+                    session, spawn_argv, persist_on_release, text=True, cwd=session.cwd, env=spawn_env,
+                    encoding="utf-8", errors="replace", stdout=output, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL, **_popen_kwargs)
         finally:
             if log:
                 os.close(output)
@@ -885,6 +885,7 @@ class ProcessRegistry(ProcessJobRecordsMixin, ProcessTerminationMixin, ProcessCh
             f"mkdir -p {q(temp_dir)} && {{ set -m; ( nohup bash -lc {q(command)} > {q(log_path)} 2>&1; "  # own group
             f"rc=$?; printf '%s\\n' \"$rc\" > {q(exit_path)} ) </dev/null >/dev/null 2>&1 & "  # never holds exec's pipes
             f"echo $! > {q(pid_path)} && cat {q(pid_path)}; }}")
+        self._job_starting(session, exit_path)  # its record stays when the reply is lost: the job may run all the same
         result = env.execute(bg_command, cwd=cwd or "", timeout=timeout, rewrite_compound_background=False, allow_cwd_fallback=allow_cwd_fallback)
         session.cwd = (result.get("cwd_fallback") or {}).get("used") or session.cwd
         output = result.get("output", "").strip()
@@ -892,6 +893,7 @@ class ProcessRegistry(ProcessJobRecordsMixin, ProcessTerminationMixin, ProcessCh
         # No PID from the wrapper (no bash in the image, sandbox gone, broken redirect): the
         # command never started, so raise like a failed Popen instead of returning a session.
         if session.pid is None:
+            self._job_launch_refused(session, result)
             raise RuntimeError(f"launch wrapper exited {result.get('returncode')} without a PID: {output or '(no output)'}")
         self._track_started(
             session, self._env_poller_loop, f"proc-poller-{session.id}", (env, log_path, pid_path, exit_path))
@@ -1154,7 +1156,7 @@ class ProcessRegistry(ProcessJobRecordsMixin, ProcessTerminationMixin, ProcessCh
             # The owner releases waiters only after its notice is queued (or its publish
             # failed, so a waiter never parks forever). A duplicate leaves the event to it.
             if was_running:
-                self._job_over(session)
+                self._job_exited(session)
             if was_running or not session._finish_claimed:
                 session._completion_event.set()
         return was_running
@@ -1763,9 +1765,7 @@ class ProcessRegistry(ProcessJobRecordsMixin, ProcessTerminationMixin, ProcessCh
             # leaves Git Bash descendants behind.
             self._terminate_host_pid(session.process.pid, session.host_start_time)
         elif session.env_ref and session.pid:
-            session._stop_confirmed = stop_confirmed(session.env_ref.execute(
-                f"kill -- -{session.pid} 2>/dev/null || kill {session.pid} 2>/dev/null; {confirm_stop_command(session.pid)}",
-                cwd="/", timeout=5))
+            session.env_ref.execute(f"kill -- -{session.pid} 2>/dev/null || kill {session.pid} 2>/dev/null", cwd="/", timeout=5)
         elif session.detached and session.pid_scope == "host" and session.pid:
             # Same fate as poll/list: a gone or reused PID means our process is
             # gone — never tree-kill the stranger — but a live PID with an

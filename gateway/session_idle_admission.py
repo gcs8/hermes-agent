@@ -59,22 +59,10 @@ def _side_agents(runner):
             yield LiveWork(thread.name, 'side_agent', 'running', session, session)
 
 
-def _processes(runner, registry, *, settle=False):
-    """``(work, whole)``: every background process not proven gone, by its record (``ProcessJobRecordsMixin``): those of
-    this process, of other interpreters on the served homes and of earlier runs."""
-    from gateway.session_authorities import all_authorities
-    homes = dict.fromkeys(str(authority_persistence(authority).scope.profile_dir) for authority in all_authorities(runner))
-    records, whole = registry.live_jobs(homes, settle=settle)
-    running = {session.id: session for session in list(registry._running.values())}  # after: an exit drops its record last
-    recorded = {job['session_id'] for job in records}
-    work = [LiveWork(job['session_id'], *(('lost_process', 'unknown') if job['lost'] and job['session_id'] not in running
-                                          else ('process', 'running')),
-                     str(job.get('owner_session_id') or ''), str(job.get('origin_session_id') or ''),
-                     tuple(step for step in job.get('handoffs') or () if isinstance(step, dict))) for job in records]
-    work += [LiveWork(sid, 'process', 'running', session.owner_session_id, session.origin_session_id, tuple(session.handoffs))
-             for sid, session in running.items() if sid not in recorded
-             and (session.output_log or not session.detached)]  # an adopted job with no log to read is its PID: gone
-    return work, whole
+def _processes(records):
+    for job in records:
+        yield LiveWork(job['session_id'], *(('lost_process', 'unknown') if job['lost'] else ('process', 'running')),
+                       job.get('owner_session_id', ''), job.get('origin_session_id', ''), tuple(job.get('handoffs', ())))
 
 
 def _notices(runner, registry):
@@ -115,17 +103,17 @@ def _notices(runner, registry):
 def live_work(authority):
     """``(work, gap)``: every live background job, and why that is not known to be all (None: it is). This process's
     memory, the job records and PIDs, never the store; safe from any thread."""
-    from hermes_constants import hermes_home_key
+    from terminal_backends.process_job_records import unrecorded_gap
     from terminal_backends.process_registry import process_registry
-    runner = authority.runner
+    runner, home = authority.runner, authority_persistence(authority).scope.profile_dir
     work = [*_delegations(), *_subagents(), *_side_agents(runner)]
     # Processes before notices: an exit leaves the first for the second.
-    processes, whole = _processes(runner, process_registry)
-    work += processes
+    records, whole = process_registry.live_jobs(home)
+    work += _processes(records)
     work += _notices(runner, process_registry)
-    if hermes_home_key(authority_persistence(authority).scope.profile_dir) not in process_registry.recovered_homes:
+    if not process_registry.jobs_recovered:
         return work, 'background processes of the previous run are not recovered yet'
-    return work, None if whole else 'the background process records are unreadable'
+    return work, unrecorded_gap(home, authority.epoch) if whole else 'the background process records are unreadable'
 
 
 def _busy(authority, ref):
@@ -151,6 +139,9 @@ def _unsupported(authority, ref):
     from gateway.config import Platform
     from gateway.session_policy import policy_for_source
     from gateway.session_managed_worker import policy_if_managed
+    served = getattr(authority.runner, 'session_authorities', None)
+    if served is not None and (len(served) > 1 or served.starting_homes()):
+        return 'this gateway serves several profiles'
     source = authority.sessions[ref.session_id].source
     if source is None or source.platform != Platform.LOCAL:
         return 'not a local session'
@@ -163,59 +154,45 @@ def _unsupported(authority, ref):
         return exc.reason
 
 
-def _folder_project(cwd, profile):
+def _folder_project(cwd):
     """``(known, project id or None)`` of the project *cwd* is in, by the sidebar's rule (``project_for_path``)."""
     if not str(cwd or '').strip():
         return True, None
     from hermes_cli import projects_db
     try:
-        with projects_db.connect_closing(profile=profile) as conn:
-            project = projects_db.project_for_path(conn, cwd, profile=profile)
+        with projects_db.connect_closing() as conn:
+            project = projects_db.project_for_path(conn, cwd)
     except Exception:  # health: allow BLE001 -- an unreadable projects.db proves nothing: the job stays unknown
         logger.debug('project lookup for a live job failed', exc_info=True)
         return False, None
     return True, None if project is None else project.id
 
 
-def _profile(authority):
-    registry = getattr(authority.runner, 'session_authorities', None)
-    return registry.profile_name(authority) if registry is not None else None
-
-
-def _read(authority, ref, unsupported, elsewhere=None, inferred=None):
+def _read(authority, ref, unsupported, inferred=None):
     if unsupported:
         raise AuthorityRefusal('unsupported_session', detail=unsupported)
     work, gap = live_work(authority)
-    return IdleEvidence(work=tuple(work), busy=_busy(authority, ref), gap=gap, elsewhere=elsewhere or {}, inferred=inferred or {})
+    return IdleEvidence(work=tuple(work), busy=_busy(authority, ref), gap=gap, inferred=inferred or {})
 
 
 def _prove(authority, ref, unsupported):
-    """The slow half, before the write: drop the records of jobs that are gone, and look up what the write may not (folders of
-    conversations with no stored project, the other served profiles' stores). A job that appears later and needs
-    one of these answers stays unknown, so it holds. Returns the evidence reader the write calls."""
-    from gateway.session_authorities import all_authorities
+    """The slow half, before the write: drop the records of jobs that are gone, and look up what the write may not: folders of
+    conversations with no stored project. A job that appears later and needs such an answer stays unknown, so it
+    holds. Returns the evidence reader the write calls."""
     from terminal_backends.process_registry import process_registry
     read = partial(_read, authority, ref, unsupported)
     if unsupported:
         return read
-    _processes(authority.runner, process_registry, settle=True)
-    elsewhere, inferred = {}, {}
-    store = authority_persistence(authority)
+    store, inferred = authority_persistence(authority), {}
+    process_registry.live_jobs(store.scope.profile_dir, settle=True)
     state = store.admissions.idle_state(session_id=ref.session_id, evidence=read())
     unknown = {view.work.owner_session_id for view in state.work if view.relation == 'unknown'} - {''}
     for link in store.admissions.conversation_links(sorted(unknown)).values():
         if link is not None and link.project_id is None and (link.root, link.cwd) not in inferred:
-            known, project = _folder_project(link.cwd, _profile(authority))
+            known, project = _folder_project(link.cwd)
             if known:
                 inferred[link.root, link.cwd] = project
-    for other in all_authorities(authority.runner):
-        if other is authority or not unknown:
-            continue
-        for sid, link in authority_persistence(other).admissions.conversation_links(sorted(unknown)).items():
-            # A folder's project is not provable here: this write cannot see that chat move, so its job stays unknown.
-            if link is not None and link.project_id is not None:
-                elsewhere[sid] = link.project_id or None
-    return partial(read, elsewhere, inferred)
+    return partial(read, inferred)
 
 
 async def submit_if_idle(connection, ref, params):

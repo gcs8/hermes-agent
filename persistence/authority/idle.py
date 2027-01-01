@@ -49,12 +49,11 @@ class LiveWork:
 
 @dataclass(frozen=True, slots=True)
 class IdleEvidence:
-    """The owner's memory at the check. ``busy`` names target work the store cannot see (a settling turn, a compaction, a side agent); ``gap`` names a registry whose content is not known to be complete. ``elsewhere`` maps session ids proven to belong to another served profile's conversation to that conversation's stored project. ``inferred`` maps ``(conversation, folder)`` to the project that folder is in (``None``: no project), for conversations with no stored one: a conversation that moved since is unproved."""
+    """The owner's memory at the check. ``busy`` names target work the store cannot see (a settling turn, a compaction, a side agent); ``gap`` names a registry whose content is not known to be complete. ``inferred`` maps ``(conversation, folder)`` to the project that folder is in (``None``: no project), for conversations with no stored one: a conversation that moved since is unproved."""
 
     work: tuple[LiveWork, ...] = ()
     busy: str | None = None
     gap: str | None = None
-    elsewhere: Mapping[str, str | None] = field(default_factory=dict)
     inferred: Mapping[tuple[str, str | None], str | None] = field(default_factory=dict)
 
 
@@ -183,8 +182,6 @@ def _view(work: LiveWork, link_of: Callable[[str], ConversationLink | None], mem
                 return WorkView(work, "unknown", found.root, None)
             project = evidence.inferred[found.root, found.cwd]
         conversation: str | None = found.root
-    elif owner in evidence.elsewhere:
-        project, conversation = evidence.elsewhere[owner], None
     else:
         return WorkView(work, "unknown", None, None)
     return WorkView(work, "project" if project and project == project_id else "unrelated", conversation, project)
@@ -214,7 +211,8 @@ def hold_refusal(state: IdleState) -> AuthorityRefusal | None:
     held = {view.relation: view.work for view in reversed(state.work)}  # the first job of each relation
     for relation, reason in (("target", "target_busy"), ("unknown", "ownership_unknown"), ("project", "project_busy")):
         if (job := held.get(relation)) is not None:
-            return AuthorityRefusal(reason, field="work", detail=f"{job.kind} {job.work_id}")
+            clear = f" may still run: once it has ended, delete process-jobs/{job.work_id}.json in the agent's home" if job.kind == "lost_process" else ""
+            return AuthorityRefusal(reason, field="work", detail=f"{job.kind} {job.work_id}{clear}")
     if state.evidence.gap:
         return AuthorityRefusal("ownership_unknown", field="registry", detail=state.evidence.gap)
     return None

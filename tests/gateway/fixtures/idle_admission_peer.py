@@ -19,6 +19,7 @@ async def probe():
     from gateway import session_finite, session_tui_side
     from gateway.run import GatewayRunner
     from gateway.run_api import start_gateway_api, stop_gateway_api
+    from gateway.session_authorities import SessionAuthorities
     from gateway.session_authority import initialize_session_authority
     from gateway.session_contract import SessionRef
     from gateway.session_context import clear_session_vars, scoped_work_session, set_session_vars
@@ -103,6 +104,9 @@ async def probe():
             # Nothing is known of the previous run's jobs until its checkpoint is read.
             out['before_recovery'] = await send('s0')
             process_registry.recover_from_checkpoint()
+            # Nor of jobs an older version left without a record, until the operator says there are none.
+            out['unconfirmed'] = await send('s1')
+            (home / 'process-jobs' / 'confirmed').write_text(str(authority.epoch))
             out['idle'] = await send('s1')
 
             unrelated = job(other)
@@ -226,9 +230,40 @@ async def probe():
             out['worker_sandbox_job'] = await send('s15')
             worker._finish_exited(boxed, 0)
             out['proven_ends'] = await send('s15')
-            (home / 'process-jobs' / 'proc_torn.json').write_text('{')
-            out['record_torn'] = await send('s17')
+            out['record_torn'] = []
+            whose = {'session_id': 'proc_torn', 'owner_session_id': other, 'origin_session_id': other}
+            for text in ('{', *(json.dumps({**whose, 'handoffs': steps}) for steps in (123, [{}]))):
+                (home / 'process-jobs' / 'proc_torn.json').write_text(text)
+                out['record_torn'].append(await send('s17'))
             reconcile('proc_torn')
+
+            # A sandbox job runs while its launch call has not answered, and after that answer is lost.
+            launched, lose = threading.Event(), threading.Event()
+
+            def execute(script, **_kwargs):
+                if 'nohup' in script:
+                    launched.set()
+                    lose.wait(30)
+                    raise TimeoutError
+                return {'returncode': 0, 'output': '__hermes_job_gone__' if ended else ''}
+            ended = False
+            with scoped_work_session(sibling):
+                launch = asyncio.create_task(asyncio.to_thread(
+                    process_registry.spawn_via_env, SimpleNamespace(execute=execute), 'x', task_id=sibling, owner_task_id=sibling))
+            await asyncio.to_thread(launched.wait, 30)
+            out['launching'] = [await send('s19')]
+            lose.set()
+            await asyncio.gather(launch, return_exceptions=True)
+            out['launching'].append(await send('s19'))
+            ended = True
+            out['launching'].append(await send('s19'))
+
+            # A gateway that serves several profiles refuses, rather than prove a job of one unrelated to another.
+            runner.session_authorities = SessionAuthorities(home, multiplexed=True)
+            runner.session_authorities.add(home, authority)
+            runner.session_authorities.add(home / 'profiles' / 'second', None, name='second')
+            out['several_profiles'] = await send('s20', after_seq=0)
+            del runner.session_authorities
 
             # A reset conversation is filed under its new segment, where its jobs run, and its turns are admitted to the old id.
             async def reset(sid, project):

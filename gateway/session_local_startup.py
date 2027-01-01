@@ -119,6 +119,8 @@ async def _prepare_operation(authority, schedule, initial):
     # This whole operation is tracked (or joined before an unpublished build can unwind).
     if initial:
         from gateway.session_detached_workers import read_hold_slots, read_resume_slots
+        from terminal_backends.process_job_records import carry_confirmation
+        await asyncio.to_thread(carry_confirmation, authority.persistence.scope.profile_dir, authority.epoch)
         # The authority is still private. Guard each FIFO before a restored route can schedule it.
         authority.detached_resume_slots.update(await asyncio.to_thread(read_resume_slots, authority))
         authority.detached_hold_slots.update(await asyncio.to_thread(read_hold_slots, authority))

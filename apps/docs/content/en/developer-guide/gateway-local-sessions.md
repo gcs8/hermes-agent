@@ -120,10 +120,22 @@ the original receipt. A gateway without the method answers `-32601`; never fall 
 conversation, project and handoffs, never what it runs. It is advice and can be stale on arrival.
 
 Every background process has a small record, `process-jobs/<id>.json` in the agent's home, that names the
-sessions that started and own it, never its command. It is removed when the process is proven gone: its exit
-was read, a stop was confirmed, or its PID and systemd scope no longer exist. Until then it holds, also after a
-restart, a container boot that clears `processes.json`, or a crash that leaves a job running in a sandbox
-(`lost_process`). Nothing can check such a job from here: delete its record once you know it no longer runs.
+sessions that started and own it, never its command. It is written before the process starts and removed when the
+process is proven gone: its exit was read, a stop was confirmed, or its PID and systemd scope no longer exist. Until
+then it holds, also after a restart, a crash during the launch, or a container boot that clears `processes.json`.
+
+Two holds end only by hand, and the refusal's `detail` says how:
+
+- `lost_process <id>`: nothing here can check this job any more, usually one in a sandbox that outlived a crash of
+  the gateway. Look in that sandbox (`docker exec <container> ps`). Once the job has ended, or the container is gone,
+  delete `process-jobs/<id>.json`.
+- `jobs without a record are not ruled out`: the first start of a version with these records, a start after an older
+  version ran in between, or a job whose record could not be written (a full disk). Make sure that no older Hermes
+  runs on this home and that no background job it started is left, on the host and in its sandboxes. Then write the
+  number from the message into `process-jobs/confirmed`. Every later start of this version carries it on.
+
+A gateway that serves more than one profile refuses (`unsupported_session`), and a hosted agent's background job
+withdraws the confirmation. `prompt.submit` and the jobs themselves are not affected by any of this.
 
 ## Deliberate behavior change: shared operator access
 
