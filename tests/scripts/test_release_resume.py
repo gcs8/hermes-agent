@@ -470,7 +470,7 @@ def test_retry_admission_reads_only_controller_runs_in_job_pages_github_serves()
         if "/actions/workflows/" in endpoint:
             return json.dumps([{"workflow_runs": rows}])
         read.append(endpoint)
-        return json.dumps([{"jobs": [{"name": "Full CI pipeline / Run tests (1/6)", "conclusion": "success"}]}])
+        return json.dumps([{"jobs": [{"name": "Full CI pipeline / Run tests (1/14)", "conclusion": "success"}]}])
     earlier, newest = resume.earlier_results({"GITHUB_REPOSITORY": "example/hermes-agent"}, CLAIM, run)
     assert newest == 100 and earlier["ci"] == "success"
     # 100-job pages of a real release run answer HTTP 502 (waiver.JOBS_PAGE_SIZE).
