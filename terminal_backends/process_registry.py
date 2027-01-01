@@ -2099,3 +2099,5 @@ def _redact_process_result(result: dict) -> dict:
     if isinstance(command, str) and command:
         result["command"] = redact_sensitive_text(command, code_file=True)
     return result
+
+# CI control run on the fork: the base without the idle admission change.
