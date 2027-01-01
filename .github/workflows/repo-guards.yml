@@ -212,7 +212,15 @@ jobs:
       - name: Check for unmapped contributor emails
         id: check-emails
         if: ${{ !cancelled() && (inputs.python || inputs.catalog) }}
-        run: python3 scripts/ci/check_contributor_emails.py
+        # Fork: origin/main is far behind, so the check would list other people's commits. Compare with the PR's base.
+        env:
+          PR_BASE: ${{ github.base_ref }}
+        run: |
+          main="$(git rev-parse refs/remotes/origin/main)"
+          if [ -n "$PR_BASE" ]; then git update-ref refs/remotes/origin/main "refs/remotes/origin/$PR_BASE"; fi
+          status=0; python3 scripts/ci/check_contributor_emails.py || status=$?
+          git update-ref refs/remotes/origin/main "$main"
+          exit "$status"
 
       - name: Upload review status artifact (contributor check)
         if: always() && steps.check-emails.outcome != 'skipped'
